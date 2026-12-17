@@ -755,7 +755,7 @@ class TestWithoutAFreightQuote:
             )
         ).scalar_one()
         assert variant.cost_price is not None
-        assert variant.sell_price == (variant.cost_price * Decimal("1.5")).quantize(Decimal("0.01"))
+        assert variant.sell_price == variant.cost_price * Decimal("1.5")
         assert variant.sell_price_currency == "USD"
         [listed] = shop.products.values()
-        assert Decimal(listed["regular_price"]) == variant.sell_price
+        assert listed["regular_price"] == f"{variant.sell_price:.2f}"

@@ -788,6 +788,7 @@ class TestAssumeZeroShipping:
                 "strategy": "percentage_markup",
                 "markupPercent": "50",
                 "assumeZeroShippingWhenUnknown": True,
+                "expectedUpdatedAt": rule["updatedAt"],
             },
             headers=headers,
         )

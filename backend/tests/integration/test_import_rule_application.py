@@ -796,9 +796,7 @@ class TestAssumeZeroShippingOptIn:
         for variant in variants:
             assert variant.cost_price is not None
             # Item cost only, +50%: shipping counted as zero.
-            assert variant.sell_price == (variant.cost_price * Decimal("1.5")).quantize(
-                Decimal("0.01")
-            )
+            assert variant.sell_price == variant.cost_price * Decimal("1.5")
         assert product.sell_price == min(v.sell_price for v in variants if v.sell_price)
 
     async def test_the_draft_records_that_zero_shipping_was_assumed(
@@ -861,6 +859,7 @@ class TestAssumeZeroShippingOptIn:
                 "strategy": "percentage_markup",
                 "markupPercent": "50",
                 "assumeZeroShippingWhenUnknown": True,
+                "expectedUpdatedAt": rule["updatedAt"],
             },
             headers=headers,
         )
