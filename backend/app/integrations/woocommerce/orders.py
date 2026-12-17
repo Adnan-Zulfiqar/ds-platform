@@ -51,7 +51,7 @@ from app.models.order import (
 )
 from app.models.store import Store, StorePlatform
 from app.repositories.order import OrderRepository
-from app.repositories.product import ProductRepository
+from app.repositories.product import ProductRepository, ProductVariantRepository
 from app.repositories.store import StoreRepository
 
 logger = get_logger(__name__)
@@ -60,6 +60,9 @@ _PAGE_SIZE: Final = 50
 #: A manual import reads at most this many pages; older history is out of scope.
 _MAX_PAGES: Final = 10
 _SKU: Final = re.compile(r"^dp-([0-9a-f-]{36})$")
+#: A variation of a variable product (``variations.variation_sku``). An
+#: order line for one carries this SKU, not the parent's.
+_VARIATION_SKU: Final = re.compile(r"^dpv-([0-9a-f-]{36})$")
 
 #: WooCommerce order status → (fulfilment, payment).
 _STATUSES: Final[dict[str, tuple[FulfillmentStatus, PaymentStatus]]] = {
@@ -116,6 +119,7 @@ class WooCommerceOrderService:
         self.session = session
         self.orders = OrderRepository(session)
         self.products = ProductRepository(session)
+        self.variants = ProductVariantRepository(session)
         self.stores = StoreRepository(session)
         self.connections = WooCommerceConnectionService(session)
 
@@ -239,9 +243,11 @@ class WooCommerceOrderService:
                 if total is not None and quantity
                 else None
             )
+            product_id, variant_id = await self._catalogue_for_sku(_text(line, "sku"))
             fields: dict[str, Any] = {
                 "external_product_id": _text(line, "product_id"),
-                "product_id": await self._product_for_sku(_text(line, "sku")),
+                "product_id": product_id,
+                "variant_id": variant_id,
                 "title": (_text(line, "name") or "")[:512] or None,
                 "quantity": quantity,
                 "unit_price": unit,
@@ -262,12 +268,29 @@ class WooCommerceOrderService:
                     setattr(existing, key, value)
         await self.session.flush()
 
-    async def _product_for_sku(self, sku: str | None) -> uuid.UUID | None:
-        match = _SKU.match(sku or "")
+    async def _catalogue_for_sku(
+        self, sku: str | None
+    ) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+        """``(product id, variant id)`` for a line's SKU, through the
+        tenant-scoped repositories, so another workspace's id in a SKU
+        resolves to nothing.
+
+        A variation's SKU names the exact variant that was sold, which
+        is what a supplier order needs. A simple product's SKU names
+        only the product, as before."""
+        variation = _VARIATION_SKU.match(sku or "")
+        match = variation or _SKU.match(sku or "")
         if match is None:
-            return None
-        product = await self.products.get_by_id(uuid.UUID(match.group(1)))
-        return product.id if product is not None else None
+            return None, None
+        try:
+            identifier = uuid.UUID(match.group(1))
+        except ValueError:  # 36 hex-and-dash characters that are not a UUID
+            return None, None
+        if variation is not None:
+            variant = await self.variants.get_by_id(identifier)
+            return (variant.product_id, variant.id) if variant is not None else (None, None)
+        product = await self.products.get_by_id(identifier)
+        return (product.id, None) if product is not None else (None, None)
 
     async def _load(self, order_id: uuid.UUID, *, lock: bool = False) -> Order:
         query = (
