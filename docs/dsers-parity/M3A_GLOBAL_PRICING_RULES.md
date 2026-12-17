@@ -33,7 +33,7 @@ missing supplier figure. The vocabulary:
 | Reason | Meaning |
 |---|---|
 | `supplier_cost_unknown` | No item cost from the supplier. |
-| `shipping_cost_unknown` | No freight figure. **Expected on every AliExpress import** — see §6. |
+| `shipping_cost_unknown` | No freight figure. **Expected on every AliExpress import** unless the rule opts in to pricing without one — see §6a. |
 | `supplier_currency_unknown` | The snapshot has no currency. |
 | `fx_rate_unavailable` | The rule declares a currency the product is not in, and this path has no FX. |
 | `no_shipping_quotes_available` | A shipping rule is configured but the supplier offered nothing priced. |
@@ -510,6 +510,58 @@ structured fields and never in a response payload.
 Fail-open on a Redis outage is unchanged, and tested: the documented trade is
 that a cache outage degrades to "no quota" rather than taking pricing down.
 
+### 6a. Pricing without a freight figure (opt-in, owner decision 2026-12-17)
+
+`pricing_rules.assume_zero_shipping_when_unknown`, shown in the rule form as
+**Treat unknown shipping as zero**. Off by default, and off on every rule
+that existed before migration 0060, so nothing changes until a merchant
+turns it on.
+
+With it on, a product whose freight cost is unknown is priced as if shipping
+were zero. It is the one place the engine substitutes a figure for a missing
+one, so it is kept narrow and loud:
+
+- **Only freight.** An unknown item cost or currency still refuses.
+- **Only when unknown.** A freight figure on the product, or one chosen by a
+  shipping rule, is always used.
+- **It is not a review reason.** The price stands and the draft is not
+  flagged. The calculation carries it separately as an *assumption*
+  (`shipping_assumed_zero`), returned by the preview and impact endpoints as
+  `assumptions`, stored on the draft in `products.pricing_assumptions`, and
+  repeated by publish readiness as the recommendation
+  `price_assumed_zero_shipping` on every channel.
+- **The profit shown is profit before real shipping.** Nothing estimates
+  the missing figure. What the supplier charges to ship an order comes out
+  of that profit.
+- **A shipping rule still wins.** A workspace with a shipping rule and no
+  supplier quotes is still held with `no_shipping_quotes_available`: the
+  option answers "no freight figure", not "no method satisfied my rule".
+- **Select-all is wider than the rule.** "Select all safe" now includes
+  drafts with no freight figure when *any* active rule in the workspace has
+  the option on. Which rule governs a draft is resolved per draft by the
+  worker, which still holds the ones its rule refuses.
+- The Pricing tab clears the assumption when the merchant sets a price
+  there: that price is their own.
+
+**Rule prices now carry their currency.** A rule wrote `sell_price` without
+`sell_price_currency`; only the Pricing tab wrote both. A rule does no FX,
+so its price is in the currency of the supplier cost, and that is what is
+now stamped (`VariantOutcome.write_to`, the single writer for import and
+bulk apply). Effect per channel:
+
+| Channel | Before | Now |
+|---|---|---|
+| WooCommerce, eBay | Refused every rule-priced variant (`selling_currency_mismatch`: no currency to compare) | Accepted when the cost currency is the store's; refused otherwise |
+| Shopify, store currency verified | Refused every rule-priced variant as priced in "an unrecorded currency" | Accepted when the cost currency is the store's; refused otherwise, naming the real currency |
+| Shopify, store currency never synced | Not checked | Not checked (unchanged) |
+
+The guard itself (`_assert_variant_prices_match_store_currency`) is not
+changed. A price is never relabelled into the store's currency.
+
+Rows priced by a rule before this change keep an empty
+`sell_price_currency` and are still refused until repriced; nothing
+backfills them, because the migration cannot know which rule priced what.
+
 ---
 
 ## 7. Known limitations
@@ -520,7 +572,8 @@ that a cache outage degrades to "no quota" rather than taking pricing down.
    lands in `needs_review` with `shipping_cost_unknown`, and no price is
    produced. This is the fail-closed design working, not a defect — but it
    means rule-driven import pricing is not yet useful in practice for
-   AliExpress. It becomes useful when a freight source exists. Tested
+   AliExpress, unless the rule opts in to pricing without freight (§6a).
+   A real freight source is still not integrated. Tested
    unstubbed in `TestAliExpressReportsNoShipping`; the tests covering a
    *priced* import stub the mapper to simulate a supplier that reports
    freight, and say so.

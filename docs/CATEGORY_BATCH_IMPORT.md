@@ -28,42 +28,43 @@ owner or admin can upload.
 
 ## Read this second: what a batch does today
 
-On a real workspace, today, a batch **imports every chosen product as a
-DropPilot draft and uploads few or none of them to WooCommerce**. Each held
-product says why. Two existing rules cause it; neither was changed here.
+A batch imports every chosen product as a DropPilot draft and then uploads it
+to WooCommerce as a WooCommerce draft **if the draft has a selling price in
+the store's currency and one enabled variant**. A product that fails either
+is held, and says why.
 
-1. **No selling price.** `aliexpress.ds.product.get` carries no freight
-   quote. The pricing calculation refuses to price without one
-   (`shipping_cost_unknown`), by design, so a pricing rule never prices an
-   import. WooCommerce publishing requires a selling price.
+1. **The selling price depends on one pricing-rule option.**
+   `aliexpress.ds.product.get` carries no freight quote, and a pricing rule
+   refuses to price without one (`shipping_cost_unknown`). That is still the
+   default. A rule with **Treat unknown shipping as zero** turned on (Global
+   Rules, off by default; owner decision 2026-12-17) prices the import from
+   its item cost alone, so the batch uploads it. Shipping then comes out of
+   the merchant's margin, and the draft, the price preview and Review &
+   publish all say the price assumed zero shipping. See
+   `docs/dsers-parity/M3A_GLOBAL_PRICING_RULES.md` section 6a.
    `TestWithoutAFreightQuote` in
-   `backend/tests/integration/test_category_import_api.py` pins this.
-2. **One variant only.** WooCommerce publishing takes a product with one
+   `backend/tests/integration/test_category_import_api.py` pins both
+   outcomes with the real mapper and the real pricing step.
+2. **The price must be in the store's currency.** A rule does no currency
+   conversion: it prices in the currency of the supplier cost. The import
+   asks AliExpress for the store's currency, so the two normally agree. When
+   they do not, the upload is held with `selling_currency_mismatch`.
+3. **One variant only.** WooCommerce publishing takes a product with one
    enabled variant (`woocommerce_multiple_variants`). Most AliExpress
-   listings have several.
+   listings have several. WooCommerce variable products are the next piece
+   of work.
 
-The products are still imported, so the merchant can open each draft, set a
+A held product is still imported, so the merchant can open the draft, set a
 price in the Pricing tab, leave one variant enabled, and use "Save as a
-WooCommerce draft" in Review & publish. The tests that show an upload
-succeeding give the imported variant a selling price in the store's currency
-directly (the `priced` helper, in place of the rule step) and use a
-one-variant payload; they say so.
+WooCommerce draft" in Review & publish.
 
-A third, latent gap was found while testing and **not** fixed, because it is
-in the pricing rules and affects every channel: when a rule does price a
-variant (at import or through "apply rules to drafts") it writes
-`sell_price` but not `sell_price_currency`. Only the Pricing tab writes
-both. WooCommerce and eBay read the currency from the variant, so a
-rule-priced single-variant product would be refused with
-`selling_currency_mismatch` even once a freight source exists.
+Fixed with the option: a rule that priced a variant (at import or through
+"apply rules to drafts") wrote `sell_price` and no `sell_price_currency`, so
+WooCommerce refused every rule-priced draft with `selling_currency_mismatch`.
+The rule now stamps the currency it priced in.
 
-Both need an owner decision before the batch is useful end to end:
-
-| Gap | Options |
-|---|---|
-| Price | A freight source (`aliexpress.ds.freight.query`, not integrated); or a pricing-rule option to price with shipping treated as zero when unknown; or let a WooCommerce *draft* be created without a price |
-| Variants | WooCommerce variable products (a publisher change of its own) |
-| Rule-priced currency | Stamp `sell_price_currency` wherever a rule writes `sell_price` (changes what Shopify's currency check sees, so it needs its own review) |
+The tests of the upload leg that are not about pricing still give the
+imported variant a price directly (the `priced` helper) and say so.
 
 ## Flow
 
