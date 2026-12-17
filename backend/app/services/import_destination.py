@@ -18,6 +18,9 @@ because nothing overrode a hardcoded default (M24A's live-traced bug — see
 2. Selected store's *verified* currency (``Store.currency_last_synced_at`` set
    — an unsynced store's currency is untrusted, same M24A authority rule
    ``PricingEngine._resolve_selling_currency`` already enforces)
+   Shopify and WooCommerce: both read the currency from the store itself
+   (Shopify ``shop.currencyCode``; WooCommerce ``/settings/general`` at
+   connect) and stamp ``currency_last_synced_at`` only then.
 3. The resolved ship-to country's mapped currency (``CURRENCY_BY_COUNTRY`` —
    GB/US only for now)
 4. Tenant's ``default_currency``
@@ -41,6 +44,13 @@ from app.models.store import StorePlatform
 from app.repositories.store import StoreRepository
 from app.repositories.tenant import TenantRepository
 from app.services.base import BaseService
+
+
+#: Channels whose ``currency_last_synced_at`` means "read from the store".
+#: WooCommerce was missing: an import for a WooCommerce store ignored the
+#: store's verified currency, fell through to the destination or workspace
+#: default, and the draft was then refused at publish for a currency mismatch.
+_VERIFIED_CURRENCY_PLATFORMS = frozenset({StorePlatform.SHOPIFY, StorePlatform.WOOCOMMERCE})
 
 
 class ImportDestinationService(BaseService):
@@ -106,7 +116,7 @@ class ImportDestinationService(BaseService):
             store = await self.stores.get_by_id(store_id)
             if (
                 store is not None
-                and store.platform is StorePlatform.SHOPIFY
+                and store.platform in _VERIFIED_CURRENCY_PLATFORMS
                 and store.currency_last_synced_at is not None
                 and store.currency
             ):
