@@ -30,6 +30,7 @@ from app.models.billing import (
     TenantSubscription,
     TrialFingerprint,
 )
+from app.models.category_import import CategoryImportItem, CategoryImportItemState
 from app.models.ebay import (
     EbayComplianceNotification,
     EbayConnection,
@@ -127,6 +128,8 @@ __all__ = [
     "AutomationRun",
     "AutomationSchedule",
     "Base",
+    "CategoryImportItem",
+    "CategoryImportItemState",
     "EbayComplianceNotification",
     "EbayConnection",
     "EbayConnectionStatus",
