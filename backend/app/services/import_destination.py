@@ -45,7 +45,6 @@ from app.repositories.store import StoreRepository
 from app.repositories.tenant import TenantRepository
 from app.services.base import BaseService
 
-
 #: Channels whose ``currency_last_synced_at`` means "read from the store".
 #: WooCommerce was missing: an import for a WooCommerce store ignored the
 #: store's verified currency, fell through to the destination or workspace
