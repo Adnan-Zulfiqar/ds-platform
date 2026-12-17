@@ -33,8 +33,17 @@ from app.integrations.shopify.schemas import (
     ShopifyPublishReadinessResponse,
     ShopifyPublishResponse,
 )
+from app.models.category_import import CATEGORY_IMPORT_OPEN_STATES, CategoryImportItem
 from app.models.product import Product, ProductSource
 from app.repositories.product import ProductImportRepository, ProductRepository
+from app.schemas.category_import import (
+    CategoryImportBatchRead,
+    CategoryImportItemRead,
+    CategoryImportStartRequest,
+    CategoryProductPage,
+    CategoryProductRead,
+    SupplierCategoryRead,
+)
 from app.schemas.common import ListQueryParams, Page, list_query_params
 from app.schemas.pipeline_bulk import (
     PipelineBulkRunCreateRequest,
@@ -68,6 +77,7 @@ from app.schemas.product import (
     ProductVersionRead,
     ProductWorkspaceCounts,
 )
+from app.services.category_import import CategoryImportService
 from app.services.image_analysis import ImageAnalysisReport
 from app.services.pipeline_bulk import PipelineBulkRunService
 from app.services.product import ProductService
@@ -81,6 +91,7 @@ from app.services.product_pipeline import (
 )
 from app.services.publish_readiness import PublishReadinessResult
 from app.tasks.ai import publish_pipeline_bulk_run
+from app.tasks.category_import import queue_after_commit as queue_category_import_after_commit
 from app.tasks.integrations.channels import push_price_quantity_after_commit
 
 router = APIRouter(prefix="/products", tags=["products"])
@@ -423,6 +434,142 @@ async def browse_feed(
         currency=currency,
     )
     return [FeedProductRead.model_validate(item) for item in items]
+
+
+# -- Category batch import (AliExpress category -> WooCommerce drafts) -------
+
+
+def _to_category_batch(
+    batch_id: uuid.UUID, rows: list[CategoryImportItem]
+) -> CategoryImportBatchRead:
+    open_rows = sum(1 for row in rows if row.state in CATEGORY_IMPORT_OPEN_STATES)
+    return CategoryImportBatchRead(
+        batch_id=batch_id,
+        store_id=rows[0].store_id,
+        total=len(rows),
+        completed=len(rows) - open_rows,
+        finished=open_rows == 0,
+        items=[CategoryImportItemRead.model_validate(row) for row in rows],
+    )
+
+
+@router.get(
+    "/category-import/categories",
+    response_model=list[SupplierCategoryRead],
+    summary="List AliExpress categories",
+)
+async def list_supplier_categories(
+    session: DbSession,
+    _authorized: RequireViewer,
+) -> list[SupplierCategoryRead]:
+    """Every AliExpress category, flat, with its parent id.
+
+    Not paginated: it is one supplier answer of a few hundred short rows, and
+    the page needs all of them to build the two-level chooser.
+    """
+    categories = await CategoryImportService(session).categories()
+    return [
+        SupplierCategoryRead(
+            id=category.category_id or 0,
+            name=category.category_name or "",
+            parent_id=category.parent_category_id,
+        )
+        for category in categories
+    ]
+
+
+@router.get(
+    "/category-import/feeds",
+    response_model=list[str],
+    summary="List AliExpress feed names",
+)
+async def list_supplier_feeds(
+    session: DbSession,
+    _authorized: RequireViewer,
+) -> list[str]:
+    """The feeds this account may browse: the fallback for when AliExpress
+    will not list a category."""
+    return await CategoryImportService(session).feed_names()
+
+
+@router.get(
+    "/category-import/products",
+    response_model=CategoryProductPage,
+    summary="List one page of a category's products",
+)
+async def list_category_products(
+    session: DbSession,
+    _authorized: RequireViewer,
+    store_id: Annotated[uuid.UUID, Query(alias="storeId")],
+    category_id: Annotated[int | None, Query(alias="categoryId", ge=1)] = None,
+    feed_name: Annotated[str | None, Query(alias="feedName", min_length=1, max_length=128)] = None,
+    page: Annotated[int, Query(ge=1, le=400)] = 1,
+) -> CategoryProductPage:
+    """25 products of one category (or one feed), each marked when the
+    workspace already has it.
+
+    The page size is fixed, not a parameter: the page uploads at most 25 and
+    a merchant who sees 25 can upload all of them.
+
+    Fails with ``aliexpress_category_search_unavailable`` when AliExpress
+    will not list the category; the client then offers a feed.
+    """
+    listed = await CategoryImportService(session).browse(
+        store_id=store_id,
+        category_id=category_id,
+        feed_name=feed_name,
+        page=page,
+    )
+    return CategoryProductPage(
+        items=[CategoryProductRead.model_validate(item) for item in listed.items],
+        page=listed.page,
+        page_size=listed.page_size,
+        has_next=listed.has_next,
+        source="feed" if listed.source == "feed" else "category",
+    )
+
+
+@router.post(
+    "/category-import/batches",
+    response_model=CategoryImportBatchRead,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Upload chosen category products to WooCommerce as drafts",
+    dependencies=[BillingWrite],
+)
+async def start_category_import(
+    session: DbSession,
+    payload: CategoryImportStartRequest,
+    principal: RequireAdmin,
+) -> CategoryImportBatchRead:
+    """Record up to 25 chosen products and queue their import and upload.
+
+    202, not 201: nothing has been imported when this returns. Each product
+    is two supplier calls and several store calls, which is far more than a
+    request should wait for. Progress is read from the batch.
+
+    Admin or owner, as for a single import.
+    """
+    batch_id, rows = await CategoryImportService(session).start(
+        store_id=payload.store_id,
+        choices=payload.items,
+        requested_by_user_id=principal.user_id,
+    )
+    queue_category_import_after_commit(session, batch_id)
+    return _to_category_batch(batch_id, rows)
+
+
+@router.get(
+    "/category-import/batches/{batch_id}",
+    response_model=CategoryImportBatchRead,
+    summary="Read a category import batch's progress",
+)
+async def get_category_import(
+    session: DbSession,
+    _authorized: RequireViewer,
+    batch_id: Annotated[uuid.UUID, Path()],
+) -> CategoryImportBatchRead:
+    rows = await CategoryImportService(session).batch(batch_id)
+    return _to_category_batch(batch_id, rows)
 
 
 @router.post(

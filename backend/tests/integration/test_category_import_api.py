@@ -1,0 +1,729 @@
+"""Category batch import through the API and the background task.
+
+Real Postgres (migrations). AliExpress is a handler behind the mocked
+transport; the WooCommerce store is the in-memory fake from the publish
+tests. **The category search answer is a hand-written fixture**, so these
+tests show how the platform behaves given that answer, not that AliExpress
+gives it.
+
+The task is driven through its coroutine (``_process_batch``) on the test's
+own loop, with ``transaction()`` redirected to savepoints on the test
+session, so each of a product's transactions really commits or rolls back on
+its own. Celery's synchronous entry point and the broker are not exercised
+here; the registration and the after-commit queueing have unit tests.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from fakeredis import aioredis as fake_aioredis
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.context import set_tenant_id
+from app.integrations.aliexpress import service as service_module
+from app.integrations.woocommerce import client as woo
+from app.models.category_import import CategoryImportItem
+from app.models.product import Product
+from app.models.shopify import StoreListing
+from app.services import product_import as import_module
+from app.tasks import category_import as tasks
+from tests.integration.test_ebay_c1_api import token_with_roles
+from tests.integration.test_products import (
+    PRODUCT_PAYLOAD,
+    auth_header,
+    connect_aliexpress,
+    patch_aliexpress,
+    register,
+)
+from tests.integration.test_woocommerce_publish import FakeWoo
+
+pytestmark = pytest.mark.integration
+
+BASE = "/api/v1/products/category-import"
+WOO_CONNECT = "/api/v1/integrations/woocommerce/connect"
+RULES = "/api/v1/global-rules"
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "aliexpress"
+SEARCH_PAYLOAD = json.loads((FIXTURES / "text_search_documented.json").read_text("utf-8"))
+CATEGORY_PAYLOAD = json.loads((FIXTURES / "category_live.json").read_text("utf-8"))
+FEEDNAMES_PAYLOAD = json.loads((FIXTURES / "feednames.json").read_text("utf-8"))
+FEED_PAYLOAD = json.loads((FIXTURES / "feed_working.json").read_text("utf-8"))
+
+ONE_VARIANT = "1005006000000001"
+MANY_VARIANTS = "1005006000000002"
+GONE = "1005006000000003"
+
+
+@pytest.fixture(autouse=True)
+def fake_redis(monkeypatch: pytest.MonkeyPatch) -> fake_aioredis.FakeRedis:
+    redis = fake_aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(service_module, "get_redis", lambda _purpose: redis)
+    return redis
+
+
+@pytest.fixture(autouse=True)
+def _allow_outbound(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.integrations.rate_limiter import RateLimitDecision
+
+    async def _allow(self: Any, tenant_id: str) -> RateLimitDecision:
+        return RateLimitDecision(allowed=True, remaining=99, retry_after_seconds=0)
+
+    monkeypatch.setattr("app.integrations.rate_limiter.OutboundRateLimiter.acquire", _allow)
+
+
+class UsdWoo(FakeWoo):
+    """The publish tests' store, trading in USD like the supplier fixture, so
+    a draft's price is in the store's currency without an FX step."""
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/settings/general"):
+            self.calls.append((request.method, "/settings/general"))
+            return httpx.Response(200, json=[{"id": "woocommerce_currency", "value": "USD"}])
+        return super().handle(request)
+
+
+@pytest.fixture
+def shop(monkeypatch: pytest.MonkeyPatch) -> UsdWoo:
+    fake = UsdWoo()
+    monkeypatch.setattr(woo, "_resolver", lambda _host: ["93.184.216.34"])
+    monkeypatch.setattr(woo, "_transport", httpx.MockTransport(fake.handle))
+    return fake
+
+
+class Supplier:
+    """AliExpress, as far as these tests need it."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, str]] = []
+        self.search: Any = SEARCH_PAYLOAD
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if "/auth/token" in str(request.url):
+            return httpx.Response(
+                200, json={"access_token": "t", "refresh_token": "r", "expires_in": 86400}
+            )
+        params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        self.calls.append(params)
+        method = params.get("method", "")
+        if method == "aliexpress.ds.category.get":
+            return httpx.Response(200, json=CATEGORY_PAYLOAD)
+        if method == "aliexpress.ds.feedname.get":
+            return httpx.Response(200, json=FEEDNAMES_PAYLOAD)
+        if method == "aliexpress.ds.recommend.feed.get":
+            return httpx.Response(200, json=FEED_PAYLOAD)
+        if method == "aliexpress.ds.text.search":
+            return httpx.Response(200, json=self.search)
+        if method == "aliexpress.ds.product.get":
+            return self._product(params.get("product_id", ""))
+        return httpx.Response(200, json={"error_response": {"code": "InvalidApiPath"}})
+
+    def _product(self, product_id: str) -> httpx.Response:
+        if product_id == GONE:
+            return httpx.Response(
+                200,
+                json={
+                    "aliexpress_ds_product_get_response": {
+                        "rsp_code": 605,
+                        "rsp_msg": "ITEM_ID_NOT_FOUND",
+                    }
+                },
+            )
+        payload = copy.deepcopy(PRODUCT_PAYLOAD)
+        result = payload["aliexpress_ds_product_get_response"]["result"]
+        result["ae_item_base_info_dto"]["product_id"] = product_id
+        if product_id != MANY_VARIANTS:
+            skus = result["ae_item_sku_info_dtos"]["ae_item_sku_info_d_t_o"]
+            result["ae_item_sku_info_dtos"]["ae_item_sku_info_d_t_o"] = skus[:1]
+        return httpx.Response(200, json=payload)
+
+    def methods(self) -> list[str]:
+        return [call.get("method", "") for call in self.calls]
+
+
+@pytest.fixture
+def supplier(monkeypatch: pytest.MonkeyPatch, shop: UsdWoo) -> Supplier:
+    """``patch_aliexpress`` replaces ``httpx.AsyncClient`` itself, so the
+    WooCommerce client's requests arrive at the same handler and are passed
+    on to the store by path."""
+    fake = Supplier()
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/wp-json/"):
+            return shop.handle(request)
+        return fake.handle(request)
+
+    patch_aliexpress(monkeypatch, route)
+    return fake
+
+
+@pytest.fixture
+def queued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Stands in for the broker."""
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(tasks.run_category_import, "delay", lambda *args: calls.append(args))
+    return calls
+
+
+@pytest.fixture
+def worker(monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession) -> None:
+    """Give the task's transactions a savepoint each on the test session."""
+
+    @asynccontextmanager
+    async def savepoint() -> AsyncIterator[AsyncSession]:
+        async with db_session.begin_nested():
+            yield db_session
+
+    monkeypatch.setattr(tasks, "transaction", savepoint)
+
+
+DRAFT_PRICE = Decimal("7.95")
+
+
+def priced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for an import that leaves the draft with a selling price.
+
+    **No import does that today.** ``aliexpress.ds.product.get`` carries no
+    freight quote, the pricing calculation refuses to price without one, and
+    a rule-applied price would not carry the variant's selling currency
+    either; the only thing that writes both is the merchant's Pricing tab.
+    WooCommerce publishing needs both. So the tests of the *upload* leg give
+    every imported variant a price in the store's currency here, in place of
+    the rule step, and change nothing else about the import.
+    ``TestWithoutAFreightQuote`` runs the real step.
+    """
+
+    async def price(self: Any, product: Product) -> None:
+        for variant in await self.variants.list_for_product(product.id):
+            variant.sell_price = DRAFT_PRICE
+            variant.sell_price_currency = "USD"
+        product.sell_price = DRAFT_PRICE
+        await self.session.flush()
+
+    monkeypatch.setattr(import_module.ProductImportService, "_apply_global_rules", price)
+
+
+async def workspace(
+    client: AsyncClient, *, pricing_rule: bool = True
+) -> tuple[dict[str, Any], dict[str, str], str]:
+    owner = await register(client)
+    headers = auth_header(owner)
+    await connect_aliexpress(client, headers)
+    response = await client.post(
+        WOO_CONNECT,
+        json={
+            "name": "Corner Shop",
+            "siteUrl": "https://shop.example.com",
+            "consumerKey": "ck_" + "1" * 40,
+            "consumerSecret": "cs_" + "2" * 40,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    if pricing_rule:
+        rule = await client.post(
+            f"{RULES}/pricing",
+            json={
+                "name": "Half again",
+                "scope": "global",
+                "strategy": "percentage_markup",
+                "markupPercent": "50",
+            },
+            headers=headers,
+        )
+        assert rule.status_code == 201, rule.text
+    return owner, headers, str(response.json()["id"])
+
+
+def tenant_of(owner: dict[str, Any]) -> uuid.UUID:
+    return uuid.UUID(str(owner["identity"]["tenant"]["id"]))
+
+
+async def start(
+    client: AsyncClient, headers: dict[str, str], store_id: str, *external_ids: str
+) -> dict[str, Any]:
+    response = await client.post(
+        f"{BASE}/batches",
+        json={
+            "storeId": store_id,
+            "items": [{"externalId": eid, "title": f"Listed {eid}"} for eid in external_ids],
+        },
+        headers=headers,
+    )
+    assert response.status_code == 202, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+async def run(owner: dict[str, Any], batch_id: str) -> dict[str, Any]:
+    result = await tasks._process_batch(tenant_of(owner), uuid.UUID(batch_id))
+    # The task clears the tenant when it finishes, as it must in a worker.
+    set_tenant_id(tenant_of(owner))
+    return result
+
+
+async def progress(client: AsyncClient, headers: dict[str, str], batch_id: str) -> dict[str, Any]:
+    response = await client.get(f"{BASE}/batches/{batch_id}", headers=headers)
+    assert response.status_code == 200, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+def by_id(batch: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item["externalId"]: item for item in batch["items"]}
+
+
+# -- Browsing ---------------------------------------------------------------
+
+
+async def test_categories_are_listed_with_their_parents(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, _store = await workspace(client)
+
+    response = await client.get(f"{BASE}/categories", headers=headers)
+
+    assert response.status_code == 200, response.text
+    rows = response.json()
+    assert {"id": 2, "name": "Food", "parentId": None} in rows
+    assert {"id": 200183144, "name": "Canned Food1", "parentId": 2} in rows
+
+
+async def test_a_category_page_asks_for_25_sorted_in_the_stores_currency(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+
+    response = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "categoryId": 200183144, "page": 2},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "category"
+    assert body["page"] == 2 and body["pageSize"] == 25
+    # 61 in total: a third page exists after the second.
+    assert body["hasNext"] is True
+    assert [item["externalId"] for item in body["items"]] == [ONE_VARIANT, MANY_VARIANTS, GONE]
+    assert body["items"][0]["orders"] == 1000
+    assert body["items"][0]["alreadyUploaded"] is False
+
+    [sent] = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
+    assert sent["categoryId"] == "200183144"
+    assert sent["pageIndex"] == "2" and sent["pageSize"] == "25"
+    # Without sortBy the gateway answered NGSELECTION_SEARCH_ERROR (Phase 3.7).
+    assert sent["sortBy"]
+    assert sent["currency"] == "USD"
+
+
+async def test_the_last_page_has_no_next(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    response = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "categoryId": 2, "page": 3},
+        headers=headers,
+    )
+    assert response.json()["hasNext"] is False
+
+
+async def test_a_product_the_workspace_has_is_marked_already_uploaded(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    imported = await client.post(
+        "/api/v1/products/import", json={"externalId": MANY_VARIANTS}, headers=headers
+    )
+    assert imported.status_code == 201, imported.text
+
+    response = await client.get(
+        f"{BASE}/products", params={"storeId": store_id, "categoryId": 2}, headers=headers
+    )
+
+    items = {item["externalId"]: item for item in response.json()["items"]}
+    assert items[MANY_VARIANTS]["alreadyUploaded"] is True
+    assert items[MANY_VARIANTS]["productId"] == imported.json()["id"]
+    assert items[ONE_VARIANT]["alreadyUploaded"] is False
+
+
+async def test_another_workspaces_import_does_not_mark_this_one(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _other, other_headers, _other_store = await workspace(client)
+    imported = await client.post(
+        "/api/v1/products/import", json={"externalId": ONE_VARIANT}, headers=other_headers
+    )
+    assert imported.status_code == 201, imported.text
+
+    _owner, headers, store_id = await workspace(client)
+    response = await client.get(
+        f"{BASE}/products", params={"storeId": store_id, "categoryId": 2}, headers=headers
+    )
+
+    assert all(item["alreadyUploaded"] is False for item in response.json()["items"])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"error_response": {"code": "NGSELECTION_SEARCH_ERROR", "msg": "search error"}},
+        {"aliexpress_ds_text_search_response": {"rsp_code": "NGSELECTION_SEARCH_ERROR"}},
+    ],
+)
+async def test_a_refused_search_is_reported_as_unavailable_not_as_an_empty_category(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo, answer: dict[str, Any]
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    supplier.search = answer
+
+    response = await client.get(
+        f"{BASE}/products", params={"storeId": store_id, "categoryId": 2}, headers=headers
+    )
+
+    assert response.status_code == 503, response.text
+    error = response.json()
+    assert error["code"] == "aliexpress_category_search_unavailable"
+    assert "feed" in error["message"]
+    assert "search error" not in response.text
+
+
+async def test_a_feed_is_listed_through_the_same_endpoint(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+
+    feeds = await client.get(f"{BASE}/feeds", headers=headers)
+    assert feeds.status_code == 200 and "AEB_ ComputerAccessories_EG" in feeds.json()
+
+    response = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "feedName": "AEB_ ComputerAccessories_EG"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "feed"
+    assert len(body["items"]) == 5 and body["hasNext"] is False
+    [sent] = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.recommend.feed.get"]
+    assert sent["page_size"] == "25"
+
+
+async def test_a_category_and_a_feed_together_or_neither_is_refused(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    neither = await client.get(f"{BASE}/products", params={"storeId": store_id}, headers=headers)
+    both = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "categoryId": 2, "feedName": "x"},
+        headers=headers,
+    )
+    assert neither.status_code == 422 and both.status_code == 422
+    assert "aliexpress.ds.text.search" not in supplier.methods()
+
+
+# -- Starting ---------------------------------------------------------------
+
+
+async def test_starting_records_the_choices_and_imports_nothing_yet(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+
+    assert batch["total"] == 2 and batch["completed"] == 0 and batch["finished"] is False
+    assert [item["state"] for item in batch["items"]] == ["queued", "queued"]
+    assert "aliexpress.ds.product.get" not in supplier.methods()
+    assert shop.products == {}
+
+
+async def test_more_than_25_products_are_refused(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo, queued: list[tuple[str, str]]
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    response = await client.post(
+        f"{BASE}/batches",
+        json={
+            "storeId": store_id,
+            "items": [{"externalId": str(1005006000000100 + n)} for n in range(26)],
+        },
+        headers=headers,
+    )
+    assert response.status_code == 422, response.text
+
+
+async def test_a_member_cannot_start_an_upload(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo, queued: list[tuple[str, str]]
+) -> None:
+    owner, _headers, store_id = await workspace(client)
+    response = await client.post(
+        f"{BASE}/batches",
+        json={"storeId": store_id, "items": [{"externalId": ONE_VARIANT}]},
+        headers=token_with_roles(owner, "member"),
+    )
+    assert response.status_code == 403, response.text
+
+
+async def test_starting_requires_authentication(client: AsyncClient) -> None:
+    response = await client.post(
+        f"{BASE}/batches",
+        json={"storeId": str(uuid.uuid4()), "items": [{"externalId": ONE_VARIANT}]},
+    )
+    assert response.status_code == 401
+
+
+async def test_another_workspaces_store_is_not_found(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+) -> None:
+    _other, _other_headers, other_store = await workspace(client)
+    _owner, headers, _store = await workspace(client)
+
+    started = await client.post(
+        f"{BASE}/batches",
+        json={"storeId": other_store, "items": [{"externalId": ONE_VARIANT}]},
+        headers=headers,
+    )
+    browsed = await client.get(
+        f"{BASE}/products", params={"storeId": other_store, "categoryId": 2}, headers=headers
+    )
+
+    assert started.status_code == 404 and browsed.status_code == 404
+    assert await db_session.scalar(sa.select(sa.func.count(CategoryImportItem.id))) == 0
+
+
+async def test_another_workspaces_batch_is_not_found(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo, queued: list[tuple[str, str]]
+) -> None:
+    _other, other_headers, other_store = await workspace(client)
+    batch = await start(client, other_headers, other_store, ONE_VARIANT)
+    _owner, headers, _store = await workspace(client)
+
+    response = await client.get(f"{BASE}/batches/{batch['batchId']}", headers=headers)
+
+    assert response.status_code == 404
+
+
+async def test_a_product_already_in_the_workspace_is_skipped_not_imported_again(
+    client: AsyncClient,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+) -> None:
+    owner, headers, store_id = await workspace(client)
+    imported = await client.post(
+        "/api/v1/products/import", json={"externalId": ONE_VARIANT}, headers=headers
+    )
+    assert imported.status_code == 201, imported.text
+    supplier.calls.clear()
+
+    batch = await start(client, headers, store_id, ONE_VARIANT)
+    await run(owner, batch["batchId"])
+
+    after = await progress(client, headers, batch["batchId"])
+    assert after["finished"] is True
+    assert after["items"][0]["state"] == "skipped"
+    assert after["items"][0]["productId"] == imported.json()["id"]
+    assert "aliexpress.ds.product.get" not in supplier.methods()
+    assert shop.products == {}
+
+
+# -- The task ---------------------------------------------------------------
+
+
+async def test_a_batch_uploads_what_it_can_and_says_why_for_the_rest(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS, GONE)
+
+    await run(owner, batch["batchId"])
+
+    after = await progress(client, headers, batch["batchId"])
+    assert after["finished"] is True and after["completed"] == 3
+    items = by_id(after)
+
+    uploaded = items[ONE_VARIANT]
+    assert uploaded["state"] == "uploaded", uploaded
+    [remote] = shop.products.values()
+    assert remote["status"] == "draft"
+    assert uploaded["storeProductId"] == str(remote["id"])
+    assert uploaded["adminUrl"] == (
+        f"https://shop.example.com/wp-admin/post.php?post={remote['id']}&action=edit"
+    )
+    assert Decimal(remote["regular_price"]) == DRAFT_PRICE
+
+    blocked = items[MANY_VARIANTS]
+    assert blocked["state"] == "needs_attention"
+    assert blocked["errorCode"] == "woocommerce_multiple_variants"
+    # It was imported all the same, and can be opened as a draft.
+    assert blocked["productId"] is not None
+    assert await db_session.get(Product, uuid.UUID(blocked["productId"])) is not None
+
+    failed = items[GONE]
+    assert failed["state"] == "failed"
+    assert failed["errorCode"] == "aliexpress_product_unavailable"
+    assert failed["productId"] is None
+
+    listing = await db_session.scalar(
+        sa.select(StoreListing).where(StoreListing.product_id == uuid.UUID(uploaded["productId"]))
+    )
+    assert listing is not None and listing.online_store_published is False
+
+
+async def test_running_the_task_twice_creates_nothing_twice(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+    await run(owner, batch["batchId"])
+    before = await progress(client, headers, batch["batchId"])
+    supplier.calls.clear()
+    shop.calls.clear()
+
+    again = await run(owner, batch["batchId"])
+
+    assert again["processed"] == 0
+    assert supplier.calls == [] and shop.calls == []
+    assert len(shop.products) == 1
+    assert await progress(client, headers, batch["batchId"]) == before
+
+
+async def test_a_product_left_mid_way_by_a_dead_worker_is_finished_without_a_duplicate(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first delivery created the WooCommerce product and died before
+    recording it. The redelivered task must adopt that product."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT)
+    await run(owner, batch["batchId"])
+    assert len(shop.products) == 1
+
+    # Put the row back to where a worker that died mid-product leaves it.
+    await db_session.execute(
+        sa.update(CategoryImportItem).values(
+            state="processing", store_product_id=None, admin_url=None, finished_at=None
+        )
+    )
+    await db_session.flush()
+
+    await run(owner, batch["batchId"])
+
+    after = await progress(client, headers, batch["batchId"])
+    assert after["items"][0]["state"] == "uploaded"
+    assert len(shop.products) == 1
+    assert after["items"][0]["storeProductId"] == str(next(iter(shop.products)))
+    assert (await db_session.scalar(sa.select(sa.func.count(Product.id)))) == 1
+
+
+async def test_a_store_that_refuses_the_product_leaves_a_draft_and_the_reason(
+    client: AsyncClient,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    shop.reject_writes = "Invalid product."
+    batch = await start(client, headers, store_id, ONE_VARIANT)
+
+    await run(owner, batch["batchId"])
+
+    item = (await progress(client, headers, batch["batchId"]))["items"][0]
+    assert item["state"] == "needs_attention"
+    assert item["errorCode"] == "woocommerce_rejected"
+    assert item["productId"] is not None
+    assert shop.products == {}
+
+
+async def test_one_products_failure_does_not_stop_the_rest(
+    client: AsyncClient,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, GONE, ONE_VARIANT)
+
+    await run(owner, batch["batchId"])
+
+    items = by_id(await progress(client, headers, batch["batchId"]))
+    assert items[GONE]["state"] == "failed"
+    assert items[ONE_VARIANT]["state"] == "uploaded"
+
+
+class TestWithoutAFreightQuote:
+    """The real mapper, unstubbed: what a batch does today."""
+
+    async def test_a_single_variant_product_is_imported_but_not_uploaded(
+        self,
+        client: AsyncClient,
+        supplier: Supplier,
+        shop: UsdWoo,
+        queued: list[tuple[str, str]],
+        worker: None,
+    ) -> None:
+        """AliExpress's product answer carries no freight, the pricing rule
+        refuses to price without it, and WooCommerce publishing needs a
+        price. So the draft is created and the upload is held back."""
+        owner, headers, store_id = await workspace(client)
+        batch = await start(client, headers, store_id, ONE_VARIANT)
+
+        await run(owner, batch["batchId"])
+
+        item = (await progress(client, headers, batch["batchId"]))["items"][0]
+        assert item["state"] == "needs_attention", item
+        assert item["productId"] is not None
+        assert item["errorMessage"]
+        assert shop.products == {}

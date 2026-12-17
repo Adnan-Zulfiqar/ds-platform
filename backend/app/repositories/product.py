@@ -186,6 +186,21 @@ class ProductRepository(TenantScopedRepository[Product]):
         result = await self.session.execute(query)
         return result.scalar_one_or_none()
 
+    async def existing_external_ids(
+        self, *, source: ProductSource, external_ids: Sequence[str]
+    ) -> dict[str, uuid.UUID]:
+        """Which of these supplier ids the workspace already has, and as
+        which product. One query for a whole page of a supplier listing."""
+        if not external_ids:
+            return {}
+        query = (
+            self._base_query()
+            .where(Product.source == source, Product.external_id.in_(list(external_ids)))
+            .with_only_columns(Product.external_id, Product.id)
+        )
+        rows = (await self.session.execute(query)).all()
+        return {str(external_id): product_id for external_id, product_id in rows}
+
     async def find_duplicate(
         self, *, source: ProductSource, external_id: str
     ) -> tuple[Product, bool] | None:
