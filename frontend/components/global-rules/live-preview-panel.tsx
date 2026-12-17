@@ -3,6 +3,7 @@
 import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { explainAssumption } from "@/components/global-rules/impact-row";
 import {
   Callout,
   DecimalInput,
@@ -393,6 +394,16 @@ export function LivePreviewPanel({
                 testId="preview-margin"
               />
             </dl>
+
+            {result.assumptions.length > 0 && (
+              <Callout tone="warning" title="Priced without a shipping cost">
+                <ul className="space-y-1" data-testid="preview-assumptions">
+                  {result.assumptions.map((assumption) => (
+                    <li key={assumption}>{explainAssumption(assumption)}</li>
+                  ))}
+                </ul>
+              </Callout>
+            )}
 
             {result.needsReview && (
               <Callout tone="warning" title="No price can be produced">

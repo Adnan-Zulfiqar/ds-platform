@@ -99,6 +99,11 @@ export interface PricingRule extends ScopeIdentifiers {
   compareAtPercent: string | null;
   shippingCostHandling: ShippingCostHandling;
   appliesToNewImports: boolean;
+  /**
+   * Off by default. On, a product whose supplier reported no freight cost
+   * is priced as if shipping were zero instead of being held for review.
+   */
+  assumeZeroShippingWhenUnknown: boolean;
   tiers: Array<Record<string, unknown>>;
   currency: string | null;
   isActive: boolean;
@@ -208,6 +213,8 @@ export interface PreviewResult {
   rounding: PriceRounding;
   needsReview: boolean;
   reviewReasons: string[];
+  /** What the figures took on trust, e.g. `shipping_assumed_zero`. */
+  assumptions: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +560,7 @@ export interface ImpactVariant {
   marginPercent: string | null;
   needsReview: boolean;
   reviewReasons: string[];
+  assumptions: string[];
 }
 
 export interface ImpactItem {
@@ -580,6 +588,8 @@ export interface ImpactItem {
   canApply: boolean;
   needsReview: boolean;
   reviewReasons: string[];
+  /** What the proposed price took on trust, e.g. `shipping_assumed_zero`. */
+  assumptions: string[];
   variants: ImpactVariant[];
 }
 
