@@ -478,6 +478,30 @@ export function useDisconnectWooCommerce() {
   });
 }
 
+export interface StoreSyncSwitches {
+  pricingSyncEnabled?: boolean;
+  inventorySyncEnabled?: boolean;
+}
+
+/**
+ * Turn a store's automatic price and stock updates on or off. While a switch
+ * is off, DropPilot's scheduled and edit-driven pushes leave that part of the
+ * store's products alone; a publish the merchant starts still sends both.
+ */
+export function useUpdateWooCommerceSync() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ storeId, ...switches }: StoreSyncSwitches & { storeId: string }) => {
+      const { data } = await apiClient.patch<Store>(`/stores/${storeId}`, switches);
+      return data;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: woocommerceStoresKey });
+      void queryClient.invalidateQueries({ queryKey: storeKeys.all });
+    },
+  });
+}
+
 /** Track E1: tell Shopify an order shipped. Repeating a tracking number is a no-op. */
 export async function shipShopifyOrder(
   orderId: string,

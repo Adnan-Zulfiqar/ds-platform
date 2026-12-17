@@ -33,7 +33,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.context import clear_context, set_tenant_id
 from app.core.logging import get_logger
 from app.database.session import transaction
-from app.integrations.aliexpress.exceptions import AliExpressError
+from app.integrations.aliexpress.exceptions import (
+    AliExpressAuthError,
+    AliExpressCatalogNotConfiguredError,
+    AliExpressError,
+    AliExpressNotConnectedError,
+    AliExpressReconnectRequiredError,
+)
+from app.integrations.aliexpress.service import AliExpressService
+from app.models.integration import AliExpressConnection, IntegrationStatus
 from app.models.product import Product, ProductStatus, ProductVariant
 from app.services.product_import import ProductImportService
 from app.tasks.integrations import channels
@@ -55,6 +63,16 @@ _STALE_AFTER = timedelta(hours=12)
 #: most of them, and the retries would arrive together.
 _SWEEP_LIMIT = 200
 
+#: Failures that say something about *access to AliExpress*, not about the
+#: product. Marking a product unavailable for one of these would flag a whole
+#: catalogue as delisted because a token died, and ``unavailable`` products
+#: drop out of the inventory sync.
+_SUPPLIER_ACCESS_ERRORS = (
+    AliExpressAuthError,
+    AliExpressNotConnectedError,
+    AliExpressCatalogNotConfiguredError,
+)
+
 
 async def _sync_one(product_id: uuid.UUID, tenant_id: uuid.UUID) -> bool:
     """Refresh a single product inside its own transaction.
@@ -75,6 +93,12 @@ async def _sync_one(product_id: uuid.UUID, tenant_id: uuid.UUID) -> bool:
                 # recorded. Acting on a mismatch would be acting across a
                 # boundary, so it is skipped rather than reconciled.
                 logger.info("product_sync_skipped", product_id=str(product_id))
+                return False
+
+            if await service.integration.catalog_needs_reconnect():
+                # Queued before the grant was refused, or the sweep raced the
+                # refusal. Nothing is fetched, logged at warning, or recorded
+                # as a failed import: the sweep reports the tenant once.
                 return False
 
             before = await price_stock_snapshot(session, product_id)
@@ -133,6 +157,9 @@ def sync_product(self: Any, product_id: str, tenant_id: str, **_: Any) -> bool:
     indistinguishable from running it once, because the underlying import
     upserts on ``(tenant_id, source, external_id)``.
 
+    A failure of *access* (a dead token, nothing connected) leaves the product
+    alone: it says nothing about the listing.
+
     A product that has been delisted upstream marks itself unavailable rather
     than failing the task. Delisting is normal catalogue churn, not an error,
     and retrying it three times with backoff would be three wasted supplier
@@ -140,6 +167,17 @@ def sync_product(self: Any, product_id: str, tenant_id: str, **_: Any) -> bool:
     """
     try:
         return asyncio.run(_sync_one(uuid.UUID(product_id), uuid.UUID(tenant_id)))
+    except AliExpressReconnectRequiredError:
+        # The refusal itself was logged once where it happened
+        # (``aliexpress_reconnect_required``). The product is untouched.
+        return False
+    except _SUPPLIER_ACCESS_ERRORS as exc:
+        logger.warning(
+            "product_sync_supplier_access_failed",
+            product_id=product_id,
+            error=type(exc).__name__,
+        )
+        return False
     except AliExpressError as exc:
         if not exc.retryable:
             logger.warning(
@@ -183,17 +221,34 @@ async def _find_stale(limit: int) -> list[tuple[uuid.UUID, uuid.UUID]]:
     """
     cutoff = datetime.now(UTC) - _STALE_AFTER
 
-    async with transaction() as session:
-        result = await session.execute(
-            sa.select(Product.id, Product.tenant_id)
-            .where(
-                Product.deleted_at.is_(None),
-                Product.status != ProductStatus.ARCHIVED,
-                sa.or_(Product.last_synced_at.is_(None), Product.last_synced_at < cutoff),
-            )
-            .order_by(Product.last_synced_at.asc().nullsfirst())
-            .limit(limit)
+    query = (
+        sa.select(Product.id, Product.tenant_id)
+        .where(
+            Product.deleted_at.is_(None),
+            Product.status != ProductStatus.ARCHIVED,
+            sa.or_(Product.last_synced_at.is_(None), Product.last_synced_at < cutoff),
         )
+        .order_by(Product.last_synced_at.asc().nullsfirst())
+        .limit(limit)
+    )
+
+    async with transaction() as session:
+        if not AliExpressService.platform_catalog_configured():
+            # Without a platform catalog token every refresh goes through the
+            # merchant's own grant. A workspace whose grant AliExpress has
+            # refused cannot refresh anything until it reconnects, so its
+            # products are left out here: one log line for the run instead of
+            # a task, a refresh attempt and a warning per product.
+            waiting = sa.select(AliExpressConnection.tenant_id).where(
+                AliExpressConnection.status == IntegrationStatus.EXPIRED
+            )
+            query = query.where(Product.tenant_id.not_in(waiting))
+            skipped = (
+                await session.execute(sa.select(sa.func.count()).select_from(waiting.subquery()))
+            ).scalar_one()
+            if skipped:
+                logger.info("product_sweep_skipped_reconnect_required", tenants=int(skipped))
+        result = await session.execute(query)
         return [(row[0], row[1]) for row in result.all()]
 
 

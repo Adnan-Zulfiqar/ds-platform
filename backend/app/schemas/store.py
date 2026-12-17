@@ -91,3 +91,18 @@ class WooCommerceConnectRequest(CamelCaseModel):
     site_url: str = Field(min_length=8, max_length=1024)
     consumer_key: SecretStr
     consumer_secret: SecretStr
+
+
+class WooCommercePublishRequest(CamelCaseModel):
+    """Publish one draft to a WooCommerce store.
+
+    Its own type rather than the shared publish request, so ``as_draft`` is
+    not accepted (and silently ignored) by the Shopify and eBay endpoints.
+    """
+
+    product_id: uuid.UUID
+    store_id: uuid.UUID | None = None
+    expected_updated_at: datetime | None = None
+    #: Create the product with WooCommerce's ``draft`` status instead of
+    #: putting it on the storefront. Default: publish live, as before.
+    as_draft: bool = False

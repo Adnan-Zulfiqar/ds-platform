@@ -11,6 +11,7 @@ import sqlalchemy as sa
 from app.core.context import clear_context, set_tenant_id
 from app.core.logging import get_logger
 from app.database.session import transaction
+from app.integrations.aliexpress.exceptions import AliExpressReconnectRequiredError
 from app.models.integration import AliExpressConnection, IntegrationStatus
 from app.models.order import SyncTrigger
 from app.services.inventory_sync import InventorySyncService
@@ -36,7 +37,13 @@ async def _sync_tenant(tenant_id: uuid.UUID) -> dict[str, Any]:
     try:
         async with transaction() as session:
             service = InventorySyncService(session)
-            run = await service.sync(trigger=SyncTrigger.SCHEDULED)
+            try:
+                run = await service.sync(trigger=SyncTrigger.SCHEDULED)
+            except AliExpressReconnectRequiredError:
+                # One line per run for this workspace. Not a task failure:
+                # retrying cannot help until the merchant reconnects.
+                logger.info("inventory_sync_skipped_reconnect_required", tenant_id=str(tenant_id))
+                return {"tenant_id": str(tenant_id), "status": "skipped_reconnect_required"}
             summary = {
                 "tenant_id": str(tenant_id),
                 "seen": run.products_seen,

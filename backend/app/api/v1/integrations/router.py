@@ -125,7 +125,7 @@ from app.models.role import RoleName
 from app.models.shopify import ShopifyConnection
 from app.repositories.product import ProductRepository
 from app.schemas.common import MessageResponse
-from app.schemas.store import StoreRead, WooCommerceConnectRequest
+from app.schemas.store import StoreRead, WooCommerceConnectRequest, WooCommercePublishRequest
 from app.services.publish_readiness import (
     CHANNEL_EBAY,
     CHANNEL_SHOPIFY,
@@ -1514,11 +1514,14 @@ async def woocommerce_publish_readiness(
     summary="Publish a draft to a WooCommerce store",
 )
 async def publish_to_woocommerce(
-    payload: ShopifyPublishReadinessRequest,
+    payload: WooCommercePublishRequest,
     session: DbSession,
     _principal: RequireAdmin,
 ) -> ShopifyPublishResponse:
-    """Admin only, matching Shopify and eBay publish. ``storeId`` is required."""
+    """Admin only, matching Shopify and eBay publish. ``storeId`` is required.
+
+    ``asDraft`` creates the product as a WooCommerce draft; the response
+    reports what the store answered (``onlineStorePublished``)."""
     if payload.store_id is None:
         from app.core.exceptions import ValidationError
 
@@ -1527,12 +1530,24 @@ async def publish_to_woocommerce(
         product_id=payload.product_id,
         store_id=payload.store_id,
         expected_updated_at=payload.expected_updated_at,
+        as_draft=payload.as_draft,
     )
+    if result.is_live:
+        message = f"Published to WooCommerce product {result.external_id}."
+    elif result.remote_status == "draft":
+        message = f"Saved to WooCommerce as draft product {result.external_id}."
+    else:
+        message = (
+            f"Sent to WooCommerce product {result.external_id}; the store reports "
+            f"its status as {result.remote_status or 'unknown'}."
+        )
     return ShopifyPublishResponse(
-        message=f"Published to WooCommerce product {result.external_id}.",
+        message=message,
         listing_id=result.listing.id,
         external_product_id=result.external_id,
-        storefront_url=result.storefront_url,
+        storefront_url=result.storefront_url or None,
+        admin_url=result.admin_url,
+        online_store_published=result.listing.online_store_published,
         updated=not result.created,
     )
 

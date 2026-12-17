@@ -93,3 +93,55 @@ test("an owner imports a store's recent orders from the card", async ({ page }) 
   await expect(card.getByRole("status")).toHaveText("Imported 3 orders (2 new, 1 updated).");
   expect(posted).toEqual([`/api/v1/integrations/woocommerce/stores/${STORE.id}/orders/import`]);
 });
+
+test("an owner turns a store's price and stock updates off and on", async ({ page }) => {
+  await mockChannelsApi(page, channelsWorld());
+  let store = { ...STORE };
+  const sent: unknown[] = [];
+  await page.route("**/api/v1/integrations/woocommerce/stores", (route) => json(route, [store]));
+  await page.route(`**/api/v1/stores/${STORE.id}`, (route) => {
+    if (route.request().method() !== "PATCH") return route.fallback();
+    const body = route.request().postDataJSON() as Record<string, boolean>;
+    sent.push(body);
+    store = { ...store, ...body };
+    return json(route, store);
+  });
+
+  await page.goto("/settings/integrations");
+  const sync = page.getByTestId("channel-woocommerce").getByTestId("woocommerce-sync");
+  const prices = sync.getByLabel("Keep prices updated");
+  const stock = sync.getByLabel("Keep stock updated");
+  await expect(prices).toBeChecked();
+  await expect(stock).toBeChecked();
+
+  // click(), not uncheck(): the box is the server's value, so it only changes
+  // once the save has answered and the list has been read again.
+  await prices.click();
+  // The box shows the server's value after the refetch, not a local guess.
+  await expect(prices).not.toBeChecked();
+  await stock.click();
+  await expect(stock).not.toBeChecked();
+  await expect(sync).toContainText("DropPilot will not change prices or stock on this store's products.");
+  await expect(sync).toContainText("Publishing a product still sends its price and stock once.");
+
+  await prices.click();
+  await expect(prices).toBeChecked();
+  // One field per request: the other switch is never sent along and reset.
+  expect(sent).toEqual([
+    { pricingSyncEnabled: false },
+    { inventorySyncEnabled: false },
+    { pricingSyncEnabled: true },
+  ]);
+});
+
+test("a member sees the sync switches but cannot change them", async ({ page }) => {
+  await mockChannelsApi(page, channelsWorld({ role: "member" }));
+  await page.route("**/api/v1/integrations/woocommerce/stores", (route) =>
+    json(route, [{ ...STORE, pricingSyncEnabled: false }]),
+  );
+  await page.goto("/settings/integrations");
+  const sync = page.getByTestId("channel-woocommerce").getByTestId("woocommerce-sync");
+  await expect(sync.getByLabel("Keep prices updated")).not.toBeChecked();
+  await expect(sync.getByLabel("Keep prices updated")).toBeDisabled();
+  await expect(sync.getByLabel("Keep stock updated")).toBeDisabled();
+});

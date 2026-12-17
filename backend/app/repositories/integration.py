@@ -12,9 +12,10 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context import require_tenant_id
 from app.models.integration import AliExpressConnection, IntegrationStatus
 from app.repositories.base import BaseRepository, TenantScopedRepository
 
@@ -40,6 +41,27 @@ class AliExpressConnectionRepository(TenantScopedRepository[AliExpressConnection
         """
         result = await self.session.execute(self._base_query())
         return result.scalar_one_or_none()
+
+    async def mark_needs_reconnect(
+        self, connection_id: uuid.UUID, *, message: str, lock_timeout_ms: int
+    ) -> None:
+        """Set one connection to ``EXPIRED`` with a single statement.
+
+        A statement rather than load-then-update because the caller runs this
+        on a second, short-lived session whose only job is to commit this one
+        fact; see ``AliExpressService._require_reconnect``. The tenant
+        predicate is the same one ``_base_query`` applies, so a foreign id
+        updates nothing. ``lock_timeout`` is transaction-scoped.
+        """
+        await self.session.execute(text(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'"))
+        await self.session.execute(
+            update(AliExpressConnection)
+            .where(
+                AliExpressConnection.id == connection_id,
+                AliExpressConnection.tenant_id == require_tenant_id(),
+            )
+            .values(status=IntegrationStatus.EXPIRED, last_error=message[:512])
+        )
 
 
 class IntegrationMaintenanceRepository(BaseRepository[AliExpressConnection]):

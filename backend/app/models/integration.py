@@ -162,6 +162,16 @@ class AliExpressConnection(IdentifiedBase):
             and not self.is_token_expired
         )
 
+    @property
+    def needs_reconnect(self) -> bool:
+        """Whether only the merchant re-authorising can make this usable.
+
+        ``EXPIRED`` is that state: the refresh token was refused, or there is
+        none and the access token has lapsed. Nothing refreshes or syncs
+        through the connection again until it is reconnected.
+        """
+        return self.status is IntegrationStatus.EXPIRED
+
     def __repr__(self) -> str:
         # No credential material, not even the ciphertext. This reaches logs.
         return (

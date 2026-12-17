@@ -34,6 +34,7 @@ from app.integrations.aliexpress.exceptions import (
     AliExpressAuthError,
     AliExpressError,
     AliExpressRateLimitError,
+    AliExpressReconnectRequiredError,
     AliExpressResponseError,
     AliExpressTimeoutError,
     AliExpressTokenExpiredError,
@@ -52,6 +53,13 @@ logger = get_logger(__name__)
 _TOKEN_EXPIRED_CODES = frozenset(
     {"27", "26", "InvalidAccessToken", "AccessTokenExpired", "IllegalAccessToken"}
 )
+
+#: Codes that mean the *refresh* token itself was refused, so no automatic
+#: recovery exists. ``IllegalRefreshToken`` is the one observed live (the
+#: owner's stack, on ``/auth/token/refresh``); others are not guessed here.
+#: ``AliExpressService.refresh_if_needed`` additionally treats any documented
+#: rejection of a refresh call as needing a reconnect.
+_REFRESH_TOKEN_REJECTED_CODES = frozenset({"IllegalRefreshToken"})
 
 #: Codes that mean the caller is over quota.
 _RATE_LIMIT_CODES = frozenset({"7", "15", "ApiCallLimit", "AppCallLimit", "ServiceCallLimit"})
@@ -311,6 +319,8 @@ class AliExpressClient:
             upstream_request_id=error.request_id,
         )
 
+        if codes & _REFRESH_TOKEN_REJECTED_CODES:
+            return AliExpressReconnectRequiredError(upstream_code=error.code)
         if codes & _TOKEN_EXPIRED_CODES:
             return AliExpressTokenExpiredError(upstream_code=error.code)
         if codes & _RATE_LIMIT_CODES:

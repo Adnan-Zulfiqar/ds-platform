@@ -5,6 +5,12 @@ carrying **absolute** values (``regular_price``, ``stock_quantity``). A task
 that runs twice (at-least-once delivery) sends the same numbers twice and
 nothing drifts. Title, description and images change only through a publish.
 
+**The store's own sync switches decide what is sent.** ``pricing_sync_enabled``
+off: no price. ``inventory_sync_enabled`` off: no stock. Both off: no request
+at all, and the listing row is left exactly as it was (a skipped listing is
+not a failed one). The switches gate these pushes only; a publish the merchant
+asks for still sends price and stock.
+
 What is recorded, and when:
 
 * A local reason it cannot be sent (several variants, no price, wrong
@@ -70,7 +76,11 @@ class WooCommercePriceQuantitySync:
         for listing, store in targets:
             if store.sync_paused_at is not None:  # an operator paused it (D-019)
                 continue
-            reason = self._local_reason(terms=terms, store=store)
+            send_price = store.pricing_sync_enabled
+            send_stock = store.inventory_sync_enabled
+            if not send_price and not send_stock:  # the merchant switched both off
+                continue
+            reason = self._local_reason(terms=terms, store=store, send_price=send_price)
             if reason is not None:
                 await self._fail(listing, reason, outcome)
                 continue
@@ -78,15 +88,14 @@ class WooCommercePriceQuantitySync:
                 await self._fail(listing, RECONNECT_MESSAGE, outcome)
                 continue
             client = self.connections.client_for(store)
+            body: dict[str, object] = {}
+            if send_price:
+                body["regular_price"] = f"{terms.price:.2f}"
+            if send_stock:
+                body["manage_stock"] = True
+                body["stock_quantity"] = terms.quantity
             try:
-                await client.put(
-                    f"/products/{listing.external_product_id}",
-                    {
-                        "regular_price": f"{terms.price:.2f}",
-                        "manage_stock": True,
-                        "stock_quantity": terms.quantity,
-                    },
-                )
+                await client.put(f"/products/{listing.external_product_id}", body)
             except WooCommerceAuthError:
                 await self._fail(listing, RECONNECT_MESSAGE, outcome)
                 continue
@@ -109,9 +118,13 @@ class WooCommercePriceQuantitySync:
         return outcome
 
     @staticmethod
-    def _local_reason(*, terms: OfferTerms, store: Store) -> str | None:
+    def _local_reason(*, terms: OfferTerms, store: Store, send_price: bool) -> str | None:
         if terms.multiple_variants:
             return "WooCommerce publishing supports one variant; this product now has several."
+        if not send_price:
+            # Price sync is off for this store: a missing or foreign-currency
+            # price is not this push's business, and must not fail the stock.
+            return None
         if terms.price is None or terms.price <= 0:
             return "This product has no selling price for this store."
         if terms.currency != normalise_currency(store.currency):

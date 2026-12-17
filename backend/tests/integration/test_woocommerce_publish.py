@@ -36,12 +36,16 @@ class FakeWoo:
     def __init__(self) -> None:
         self.products: dict[int, dict[str, Any]] = {}
         self.calls: list[tuple[str, str]] = []
+        #: The JSON body of every write, in order (what was actually sent).
+        self.writes: list[dict[str, Any]] = []
         self.next_id = 100
         self.reject_writes: str | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/wp-json/wc/v3")
         self.calls.append((request.method, path))
+        if request.method in ("POST", "PUT") and request.content:
+            self.writes.append(json.loads(request.content))
         if path == "/settings/general":
             return httpx.Response(200, json=[{"id": "woocommerce_currency", "value": "GBP"}])
         if path == "/products" and request.method == "GET":
@@ -262,3 +266,158 @@ async def test_a_member_may_not_publish(
     )
     assert response.status_code == 403
     assert shop.products == {}
+
+
+# --- Publishing as a WooCommerce draft --------------------------------------
+
+
+async def test_as_draft_creates_a_woocommerce_draft_and_records_it_as_not_live(
+    client: AsyncClient, db_session: AsyncSession, shop: FakeWoo
+) -> None:
+    owner, store_id = await connected(client)
+    product_id = await draft(db_session, owner)
+
+    response = await client.post(
+        PUBLISH,
+        json={"productId": str(product_id), "storeId": store_id, "asDraft": True},
+        headers=auth_header(owner),
+    )
+
+    assert response.status_code == 200, response.text
+    [remote] = shop.products.values()
+    assert remote["status"] == "draft"
+    assert remote["regular_price"] == "12.50" and remote["stock_quantity"] == 7
+    body = response.json()
+    assert body["message"] == f"Saved to WooCommerce as draft product {remote['id']}."
+    assert body["onlineStorePublished"] is False
+    # A draft's permalink only works for a signed-in WordPress user, so it is
+    # not handed out as a shop link; the edit screen is.
+    assert body["storefrontUrl"] is None
+    assert body["adminUrl"] == (
+        f"https://shop.example.com/wp-admin/post.php?post={remote['id']}&action=edit"
+    )
+    listing = await db_session.scalar(
+        sa.select(StoreListing).where(StoreListing.product_id == product_id)
+    )
+    assert listing is not None
+    assert listing.online_store_published is False
+    assert listing.published_at is None and listing.storefront_url is None
+
+
+async def test_the_default_still_publishes_live(
+    client: AsyncClient, db_session: AsyncSession, shop: FakeWoo
+) -> None:
+    owner, store_id = await connected(client)
+    product_id = await draft(db_session, owner)
+
+    response = await client.post(
+        PUBLISH,
+        json={"productId": str(product_id), "storeId": store_id},
+        headers=auth_header(owner),
+    )
+
+    [remote] = shop.products.values()
+    assert remote["status"] == "publish"
+    body = response.json()
+    assert body["message"] == f"Published to WooCommerce product {remote['id']}."
+    assert body["onlineStorePublished"] is True
+    assert body["storefrontUrl"] == remote["permalink"]
+    listing = await db_session.scalar(
+        sa.select(StoreListing).where(StoreListing.product_id == product_id)
+    )
+    assert listing is not None and listing.published_at is not None
+
+
+async def test_a_draft_rerun_does_not_duplicate_and_does_not_touch_the_status(
+    client: AsyncClient, db_session: AsyncSession, shop: FakeWoo
+) -> None:
+    """At-least-once delivery: the batch task can run twice. The second run
+    updates the same product, and a product the merchant published in
+    WordPress in between stays published."""
+    owner, store_id = await connected(client)
+    product_id = await draft(db_session, owner)
+    body = {"productId": str(product_id), "storeId": store_id, "asDraft": True}
+    await client.post(PUBLISH, json=body, headers=auth_header(owner))
+    [remote] = shop.products.values()
+    remote["status"] = "publish"  # the merchant reviewed it and put it live
+    shop.writes.clear()
+
+    again = await client.post(PUBLISH, json=body, headers=auth_header(owner))
+
+    assert again.status_code == 200, again.text
+    assert len(shop.products) == 1
+    [update] = shop.writes
+    assert "status" not in update and "images" not in update
+    assert remote["status"] == "publish"
+    # The record follows what the store says, not what was asked.
+    assert again.json()["onlineStorePublished"] is True
+
+
+async def test_a_lost_draft_response_is_adopted_by_sku(
+    client: AsyncClient, db_session: AsyncSession, shop: FakeWoo
+) -> None:
+    owner, store_id = await connected(client)
+    product_id = await draft(db_session, owner)
+    shop.products[55] = {"id": 55, "sku": f"dp-{product_id}", "status": "draft"}
+
+    response = await client.post(
+        PUBLISH,
+        json={"productId": str(product_id), "storeId": store_id, "asDraft": True},
+        headers=auth_header(owner),
+    )
+
+    assert response.json()["externalProductId"] == "55"
+    assert list(shop.products) == [55]
+    assert response.json()["onlineStorePublished"] is False
+
+
+async def test_publishing_a_draft_listing_live_later_marks_it_live(
+    client: AsyncClient, db_session: AsyncSession, shop: FakeWoo
+) -> None:
+    owner, store_id = await connected(client)
+    product_id = await draft(db_session, owner)
+    body = {"productId": str(product_id), "storeId": store_id}
+    await client.post(PUBLISH, json={**body, "asDraft": True}, headers=auth_header(owner))
+
+    live = await client.post(PUBLISH, json=body, headers=auth_header(owner))
+
+    [remote] = shop.products.values()
+    assert remote["status"] == "publish"
+    assert live.json()["onlineStorePublished"] is True
+    listing = await db_session.scalar(
+        sa.select(StoreListing)
+        .where(StoreListing.product_id == product_id)
+        .execution_options(populate_existing=True)
+    )
+    assert listing is not None and listing.published_at is not None
+    assert listing.storefront_url == remote["permalink"]
+
+
+async def test_a_status_the_store_chose_itself_is_recorded_honestly(
+    client: AsyncClient, db_session: AsyncSession, shop: FakeWoo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key whose WordPress user may not publish gets ``pending`` back."""
+    owner, store_id = await connected(client)
+    product_id = await draft(db_session, owner)
+    original = shop.handle
+
+    def pending(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        if request.method == "POST" and request.url.path.endswith("/products"):
+            created = json.loads(response.content)
+            created["status"] = "pending"
+            shop.products[created["id"]]["status"] = "pending"
+            return httpx.Response(201, json=created)
+        return response
+
+    monkeypatch.setattr(woo, "_transport", httpx.MockTransport(pending))
+
+    response = await client.post(
+        PUBLISH,
+        json={"productId": str(product_id), "storeId": store_id},
+        headers=auth_header(owner),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["onlineStorePublished"] is False
+    assert "pending" in response.json()["message"]

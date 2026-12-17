@@ -130,9 +130,13 @@ def test_supplier_refresh_pushes_only_when_price_or_stock_moved(
     class FakeImport:
         def __init__(self, _session: object) -> None:
             self.products = self
+            self.integration = self
 
         async def get_by_id(self, _id: uuid.UUID) -> Product:
             return Product()
+
+        async def catalog_needs_reconnect(self) -> bool:
+            return False
 
         async def import_product(self, **_: Any) -> None: ...
 

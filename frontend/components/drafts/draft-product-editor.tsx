@@ -848,6 +848,10 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
       ? publishPlatform
       : "shopify";
 
+  // WooCommerce only: create the product as a WooCommerce draft. UI state,
+  // sent with the publish request; the server's answer says what happened.
+  const [wooAsDraft, setWooAsDraft] = useState(false);
+
   async function handlePublish(options: { replaceAiContent?: boolean } = {}) {
     setPublishError(null);
     setPublishOk(null);
@@ -896,6 +900,7 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
         ...(options.replaceAiContent && publishChannel === "shopify"
           ? { replaceAiContent: true }
           : {}),
+        ...(publishChannel === "woocommerce" && wooAsDraft ? { asDraft: true } : {}),
       });
       setPublishResult(result);
       setPublishResultAt(Date.now());
@@ -1729,6 +1734,11 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
               shopify={panelShopifyState}
               hasEditingConflict={isConflicted}
               onPublish={() => void handlePublish()}
+              wooDraft={
+                publishChannel === "woocommerce"
+                  ? { checked: wooAsDraft, onChange: setWooAsDraft }
+                  : undefined
+              }
               liveAiContent={liveAiContent}
               onReplaceAiContent={() => void handlePublish({ replaceAiContent: true })}
               onOpenSection={(next) => selectTab(next)}

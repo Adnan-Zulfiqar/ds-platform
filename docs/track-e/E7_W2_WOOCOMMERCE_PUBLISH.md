@@ -38,6 +38,39 @@ ones eBay uses, imported from `app/integrations/ebay/listing_content.py`
 rather than copied. Their rules are the same, and one copy keeps readiness
 and publish agreeing.
 
+## Live, or as a WooCommerce draft (2026-12-17)
+
+`POST /integrations/woocommerce/publish` takes `asDraft` (default `false`).
+The request type is WooCommerce's own (`WooCommercePublishRequest`), so the
+Shopify and eBay endpoints do not accept the field.
+
+| | `asDraft: false` (default) | `asDraft: true` |
+|---|---|---|
+| Create | `status: publish` | `status: draft` |
+| Update | `status: publish` | no `status` sent |
+
+**Decision: a draft-mode update does not send a status.** The category batch
+runs as a Celery task with at-least-once delivery, so the same product can be
+sent twice. Sending `draft` again would take a product off the storefront
+that the merchant had reviewed and published in WordPress between the two
+runs. The cost: draft mode cannot move a live product back to draft. That is
+done in WordPress.
+
+**The listing records what the store answered, not what was asked.**
+
+| Store's `status` | `online_store_published` | `storefront_url` | `published_at` |
+|---|---|---|---|
+| `publish` | true | the permalink | set if empty |
+| `draft`, `pending`, `private` | false | none | not set |
+
+A draft's permalink is a preview address that works only for a signed-in
+WordPress user, so it is not kept as a shop link. `admin_url` is the
+product's WordPress edit screen, built from the connected store address.
+`pending` is what a key gets back when its WordPress user may not publish.
+
+Review & publish shows a "Save as a WooCommerce draft" checkbox when the
+chosen store is a WooCommerce store.
+
 ## Never two products for one draft
 
 Before creating a product, the publish looks for an existing one in this
@@ -76,9 +109,17 @@ in-memory fake store. It covers:
 - disconnected and unverified stores being refused;
 - members being refused.
 
+Draft mode, in the same file: a draft is created and recorded as not live;
+the default still publishes live; a rerun neither duplicates nor sends a
+status; a lost draft response is adopted by SKU; a later live publish marks
+the listing live; a status the store chose itself (`pending`) is recorded.
+
 `frontend/tests/e2e/woocommerce-publish.spec.ts` checks that choosing a
 WooCommerce store routes readiness and publish to the WooCommerce endpoints
 and never to Shopify.
+
+The same spec checks that the draft checkbox is offered for a WooCommerce
+store only and sends `asDraft: true`.
 
 ## Not verified
 

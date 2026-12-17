@@ -10,6 +10,85 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - AliExpress to WooCommerce working path (2026-12-17, owner request)
+
+The owner asked that the AliExpress to WooCommerce path be in working
+condition before anything else. Four changes; Shopify, eBay, Etsy and TikTok
+are untouched except where noted.
+
+- **A refused AliExpress refresh token is no longer retried for every
+  product.** Live on the owner's stack: `POST /rest/auth/token/refresh`
+  answered `IllegalRefreshToken`, the connection was marked `error`, and each
+  scheduled product refresh then repeated the same refresh call and warning.
+  Cause: the code was in no mapping, so it surfaced as a generic response
+  error; `refresh_if_needed` never looked at the connection's status; and the
+  status it did write was rolled back with the failing request or task.
+  - New `AliExpressReconnectRequiredError` (`aliexpress_reconnect_required`,
+    409). The connection moves to `expired`, the state the Integrations card
+    ("Reconnect required") and Home ("AliExpress needs attention", next step
+    "Reconnect AliExpress") already render. `last_error` holds our message,
+    never upstream text.
+  - The state is committed on its own database session
+    (`AliExpressService._require_reconnect`), so it survives the rollback.
+  - While it lasts nothing refreshes: `products.sweep_stale` leaves the
+    workspace's products out and logs one line
+    (`product_sweep_skipped_reconnect_required`), a queued `products.sync_one`
+    returns without a call, and `inventory.sync` is skipped with one line
+    (`inventory_sync_skipped_reconnect_required`). A run that meets the
+    refusal part-way stops, is recorded as failed with the reason, and
+    notifies once.
+  - A transient failure during a refresh (timeout, 5xx, quota) no longer
+    changes the status. Before, it set `error`, which dropped the workspace
+    from the hourly health check and the inventory sync until some other
+    call happened to refresh the token.
+  - With `ALIEXPRESS_CATALOG_ACCESS_TOKEN` set, catalogue calls do not use
+    the merchant's grant, so none of this applies to product refresh.
+- **A dead token no longer flags products as unavailable.**
+  `products.sync_one` marked a product `unavailable` on any non-retryable
+  AliExpress error, including "the token is dead" and "nothing is
+  connected". `unavailable` products drop out of the inventory sync, and
+  nothing ever cleared the status. Access failures now leave the product
+  alone, and a product the supplier returns again goes back to `draft`.
+- **WooCommerce: the store's price and stock switches are enforced.**
+  `pricing_sync_enabled` and `inventory_sync_enabled` were stored and
+  ignored. `WooCommercePriceQuantitySync.push` (every scheduled and
+  edit-driven push goes through it) now sends no price when price sync is
+  off, no stock when stock sync is off, and nothing at all when both are off;
+  the listing is left as it was. A publish the merchant starts still sends
+  both. The switches are on the WooCommerce card in Settings > Integrations
+  (owner or admin).
+- **WooCommerce: publish as a WooCommerce draft.** `POST
+  /integrations/woocommerce/publish` accepts `asDraft` (default false:
+  unchanged). The product is created with WooCommerce's own `draft` status.
+  A rerun in draft mode updates the same product and does not send a status,
+  so a product the merchant has since published in WordPress stays
+  published. The listing records what the store answered:
+  `onlineStorePublished` (true only for `publish`), no storefront link and no
+  `published_at` for a draft, and the WordPress edit link in `adminUrl`.
+  Review & publish offers it as a checkbox for WooCommerce stores.
+- **An import for a WooCommerce store asks AliExpress for that store's
+  currency.** `ImportDestinationService.resolve_currency` trusted a verified
+  store currency for Shopify only, so a WooCommerce import fell back to the
+  destination's or the workspace's currency and the draft was then refused
+  at publish with `selling_currency_mismatch`.
+- **Known limitations, recorded:**
+  - `order_sync_enabled` is still not enforced, and the two enforced
+    switches apply to WooCommerce only. Shopify and eBay pushes still ignore
+    them.
+  - WooCommerce publishing still takes one variant
+    (`woocommerce_multiple_variants`). Most AliExpress listings have
+    several.
+  - Only `IllegalRefreshToken` is named as a refresh-token refusal. Any
+    other documented, non-retryable rejection of the refresh call is treated
+    the same way; an unreadable answer still sets `error` and can be retried
+    by the next call.
+  - A product flagged `unavailable` before this change stays so until its
+    next successful refresh.
+- **No schema change.** Alembic head stays `0058`.
+- Not verified: a live AliExpress refresh (the owner's token is dead, which
+  is the case being fixed) and a real WooCommerce store. Tests use a mocked
+  AliExpress transport and an in-memory WooCommerce fake.
+
 ### Added - listed stock setting (2026-10-12, owner request)
 
 - **Global Rules → Stock.** A workspace can list one quantity (e.g. 14) for

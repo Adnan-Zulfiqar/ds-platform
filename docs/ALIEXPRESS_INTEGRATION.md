@@ -302,6 +302,53 @@ synchronised wave — which is what stops the provider recovering.
 upstream error code. Never the request parameters (which carry the app key and
 signature) and never the response body (which carries tokens).
 
+### A refused refresh token: "needs reconnect" (2026-12-17)
+
+Observed live on the owner's stack: `POST /rest/auth/token/refresh` answered
+`IllegalRefreshToken`. Nothing can refresh that grant; only the merchant
+authorising again can.
+
+| Refresh outcome | Connection status | Raised |
+|---|---|---|
+| Success | `connected` | - |
+| Refused: an auth error, or any documented non-retryable upstream code | `expired` | `AliExpressReconnectRequiredError` (409 `aliexpress_reconnect_required`) |
+| Transient: timeout, 5xx, quota | unchanged | the transient error |
+| Unreadable answer, no upstream code | `error` | `AliExpressResponseError` |
+| Access token lapsed and there is no refresh token | `expired` | `AliExpressReconnectRequiredError` |
+
+Three decisions:
+
+- **`expired` is sticky and checked first.** `refresh_if_needed` raises
+  without a network call while the connection is `expired`. Before, it never
+  read the status, so every product refresh repeated the dead call.
+  `begin_connection` (the merchant reconnecting) is the only thing that
+  clears it.
+- **The state is committed separately.** The caller raises straight after,
+  and both the request dependency and `transaction()` roll back on an
+  exception, which would discard the status and restart the loop.
+  `_require_reconnect` writes it on an independent session first, then in
+  the caller's session. The order avoids the caller's own row lock; a 3 s
+  `lock_timeout` covers a caller that already changed the row. Best-effort:
+  a failure to persist is logged and does not replace the reconnect error.
+- **Sync jobs skip, once per run.** They ask
+  `AliExpressService.catalog_needs_reconnect()` (one indexed read, no
+  network). It is `False` whenever `ALIEXPRESS_CATALOG_ACCESS_TOKEN` is set,
+  because catalogue calls then do not use the merchant's grant.
+
+| Job | Behaviour while a workspace needs a reconnect |
+|---|---|
+| `products.sweep_stale` | its products are left out; one `product_sweep_skipped_reconnect_required` line with the workspace count |
+| `products.sync_one` | returns without a call; the product is not marked `unavailable` |
+| `inventory.sync` | fans out to `connected` workspaces only; a workspace that turns out to need a reconnect is skipped with one `inventory_sync_skipped_reconnect_required` line |
+| an inventory run that meets the refusal part-way | stops, is recorded `failed` with the code, one notification linking to Integrations |
+
+The merchant sees it on the AliExpress card ("Reconnect required", with our
+message) and on Home (attention item and the "Reconnect AliExpress" next
+step). Both already rendered `expired`; no new screen was added.
+
+Only `IllegalRefreshToken` is named in the client. Other refresh-token codes
+are not guessed; the "any documented non-retryable code" rule covers them.
+
 ---
 
 ## Rate limiting

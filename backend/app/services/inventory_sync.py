@@ -15,7 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError
 from app.core.logging import get_logger
-from app.integrations.aliexpress.exceptions import AliExpressError
+from app.integrations.aliexpress.exceptions import (
+    AliExpressError,
+    AliExpressReconnectRequiredError,
+)
 from app.models.inventory import InventoryChangeReason, InventorySyncRun
 from app.models.notification import NotificationKind
 from app.models.order import SyncRunStatus, SyncTrigger
@@ -51,6 +54,12 @@ class InventorySyncService(BaseService):
         requested_by_user_id: uuid.UUID | None = None,
         limit: int = 200,
     ) -> InventorySyncRun:
+        if await self.imports.integration.catalog_needs_reconnect():
+            # Known before a single supplier call: nothing can be refreshed
+            # until the merchant reconnects. No run row, no notification per
+            # schedule tick; the scheduled task logs it once.
+            raise AliExpressReconnectRequiredError()
+
         running = await self._find_running()
         if running is not None:
             raise ConflictError("An inventory sync is already running.")
@@ -70,6 +79,7 @@ class InventorySyncService(BaseService):
             targets = await self._targets(store_id=store_id, product_id=product_id, limit=limit)
             seen = 0
             changed = 0
+            reconnect: AliExpressReconnectRequiredError | None = None
             for product in targets:
                 before = product.stock_quantity
                 try:
@@ -78,6 +88,12 @@ class InventorySyncService(BaseService):
                         requested_by_user_id=requested_by_user_id,
                         ship_to_country=(product.import_ship_to_country or product.ship_to_country),
                     )
+                except AliExpressReconnectRequiredError as exc:
+                    # AliExpress refused the grant during this run. Every
+                    # remaining product would fail the same way, so the run
+                    # stops here instead of failing once per product.
+                    reconnect = exc
+                    break
                 except AliExpressError as exc:
                     logger.warning(
                         "inventory_sync_product_failed",
@@ -102,8 +118,24 @@ class InventorySyncService(BaseService):
 
             run.products_seen = seen
             run.products_changed = changed
-            run.status = SyncRunStatus.SUCCEEDED
             run.finished_at = datetime.now(UTC)
+            if reconnect is not None:
+                # Returned, not raised, so the caller commits what the run did
+                # before the refusal and the run row records why it stopped.
+                run.status = SyncRunStatus.FAILED
+                run.error_code = reconnect.code
+                run.error_message = reconnect.message[:1024]
+                await self.session.flush()
+                logger.warning("inventory_sync_stopped_reconnect_required", run_id=str(run.id))
+                await self.notifications.notify(
+                    kind=NotificationKind.SYNC_FAILED,
+                    title="Inventory sync stopped: reconnect AliExpress",
+                    body=reconnect.message,
+                    href="/settings/integrations",
+                    payload={"runId": str(run.id), "code": reconnect.code},
+                )
+                return run
+            run.status = SyncRunStatus.SUCCEEDED
             await self.session.flush()
 
             if changed:

@@ -42,8 +42,10 @@ test("a WooCommerce store uses the WooCommerce readiness and publish endpoints",
       ),
     });
   });
+  const published: Array<Record<string, unknown>> = [];
   await page.route("**/api/v1/integrations/woocommerce/publish", async (route) => {
     calls.push("publish:woocommerce");
+    published.push(route.request().postDataJSON() as Record<string, unknown>);
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -72,4 +74,65 @@ test("a WooCommerce store uses the WooCommerce readiness and publish endpoints",
   await expect.poll(() => calls.includes("publish:woocommerce")).toBe(true);
   await expect(page.getByText("Published to WooCommerce product 101.").first()).toBeVisible();
   expect(calls.some((c) => c.includes("/integrations/shopify/"))).toBe(false);
+  // Live is the default: the draft option is offered but not sent unless ticked.
+  expect(published[0]).not.toHaveProperty("asDraft");
+});
+
+test("a WooCommerce store can receive the product as a WooCommerce draft", async ({ page }) => {
+  await openMockedEditor(page);
+  const sent: Array<Record<string, unknown>> = [];
+  const stores = mockShopifyStoresResponse();
+  stores.items.push({
+    ...stores.items[0],
+    id: WOO_STORE_ID,
+    name: "Corner Shop",
+    slug: "woo-shop-example-com",
+    platform: "woocommerce",
+    currency: "GBP",
+    settings: {},
+  });
+  await page.route("**/api/v1/stores**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(stores) }),
+  );
+  await page.route("**/api/v1/integrations/*/publish-readiness", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(mockPublishReadiness({ channel: "woocommerce", storeId: WOO_STORE_ID })),
+    }),
+  );
+  await page.route("**/api/v1/integrations/woocommerce/publish", async (route) => {
+    sent.push(route.request().postDataJSON() as Record<string, unknown>);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        message: "Saved to WooCommerce as draft product 101.",
+        listingId: "77777777-7777-4777-8777-777777777777",
+        externalProductId: "101",
+        storefrontUrl: null,
+        adminUrl: "https://shop.example.com/wp-admin/post.php?post=101&action=edit",
+        onlineStorePublished: false,
+        updated: false,
+        contentSource: "product",
+        contentVersionId: null,
+      }),
+    });
+  });
+
+  await page.goto(`/drafts/${DEMO_PRODUCT_ID}?tab=publishing`);
+  const select = page.getByTestId("publish-store-select");
+  await expect(select).toBeVisible({ timeout: 30_000 });
+  // The option belongs to WooCommerce only: it is not offered for Shopify.
+  await expect(page.getByTestId("woocommerce-as-draft")).toHaveCount(0);
+  await select.selectOption(WOO_STORE_ID);
+
+  const option = page.getByTestId("woocommerce-as-draft");
+  await expect(option).toBeVisible();
+  await option.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Save as WooCommerce draft" }).first().click();
+
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ productId: DEMO_PRODUCT_ID, storeId: WOO_STORE_ID, asDraft: true });
+  await expect(page.getByText("Saved to WooCommerce as draft product 101.").first()).toBeVisible();
 });
