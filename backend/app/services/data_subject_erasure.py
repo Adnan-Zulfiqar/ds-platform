@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import get_logger
 from app.core.redis import CacheClient, CacheError, RedisPurpose, get_redis
 from app.models.ai_prompt import AIPrompt, PromptExecution
+from app.models.category_import import CategoryImportItem
 from app.models.ebay import EbayConnection
 from app.models.email_verification import EmailVerificationToken
 from app.models.identity import UserIdentity
@@ -281,6 +282,13 @@ USER_REFERENCES: Final[tuple[UserReference, ...]] = (
         PipelineBulkRunCancelRequest.requested_by_user_id,
         "clear",
         PipelineBulkRunCancelRequest.tenant_id,
+    ),
+    UserReference(
+        "category_import_items",
+        CategoryImportItem,
+        CategoryImportItem.requested_by_user_id,
+        "clear",
+        CategoryImportItem.tenant_id,
     ),
     UserReference("stores", Store, Store.connected_by_user_id, "clear", Store.tenant_id),
     # Marketplace connections belong to the *workspace*, not the person who
