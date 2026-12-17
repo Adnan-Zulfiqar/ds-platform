@@ -193,9 +193,13 @@ export function summariseChannels(input: {
         id: "aliexpress",
         label: "AliExpress",
         state: "needs-attention",
-        detail: connection.isTokenExpired
-          ? "Authorization expired. Reconnect to keep importing and syncing."
-          : (connection.lastError ?? "Connection needs attention. Reconnect to continue."),
+        // `expired` is the server's "only reconnecting fixes this" state: the
+        // refresh token was refused. It can arrive before the access token's
+        // own expiry time has passed.
+        detail:
+          connection.status === "expired" || connection.isTokenExpired
+            ? "Authorization expired. Reconnect to keep importing and syncing."
+            : (connection.lastError ?? "Connection needs attention. Reconnect to continue."),
         usable: false,
       });
     } else {

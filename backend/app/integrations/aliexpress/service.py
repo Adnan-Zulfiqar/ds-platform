@@ -36,6 +36,7 @@ from app.core.encryption import (
 )
 from app.core.exceptions import ValidationError
 from app.core.redis import RedisPurpose, get_redis, take_once
+from app.database.session import session_factory
 from app.integrations.aliexpress.auth import (
     OAuthState,
     build_authorization_url,
@@ -48,6 +49,7 @@ from app.integrations.aliexpress.exceptions import (
     AliExpressError,
     AliExpressNotConnectedError,
     AliExpressOAuthStateError,
+    AliExpressReconnectRequiredError,
 )
 from app.integrations.aliexpress.schemas import AliExpressTokenResponse
 from app.models.integration import AliExpressConnection, IntegrationStatus
@@ -175,6 +177,8 @@ class AliExpressService(BaseService):
         """
         connection = await self.require_connection()
         connection = await self.refresh_if_needed(connection)
+        if connection.needs_reconnect:
+            raise AliExpressReconnectRequiredError()
         if not connection.encrypted_access_token:
             raise ValidationError("AliExpress is not connected for this workspace.")
         return self.build_client(
@@ -204,6 +208,12 @@ class AliExpressService(BaseService):
             access_token=token,
         )
 
+    @staticmethod
+    def platform_catalog_configured() -> bool:
+        """Whether catalogue calls use the platform token (no merchant grant)."""
+        raw = settings.aliexpress.catalog_access_token
+        return raw is not None and bool(raw.get_secret_value().strip())
+
     async def client_for_catalog(self) -> AliExpressClient:
         """Resolve a client for product fetch / feed / catalogue sync.
 
@@ -211,13 +221,24 @@ class AliExpressService(BaseService):
         merchant's connected seller token, so existing workspaces keep working
         until the operator configures ``ALIEXPRESS_CATALOG_ACCESS_TOKEN``.
         """
-        raw = settings.aliexpress.catalog_access_token
-        if raw is not None and raw.get_secret_value().strip():
+        if self.platform_catalog_configured():
             return self.catalog_client()
         try:
             return await self.authenticated_client()
         except (AliExpressNotConnectedError, ValidationError) as exc:
             raise AliExpressCatalogNotConfiguredError() from exc
+
+    async def catalog_needs_reconnect(self) -> bool:
+        """Whether this tenant's supplier calls cannot run until a reconnect.
+
+        A cheap, network-free preflight for the scheduled jobs: one indexed
+        read. ``False`` whenever the platform catalog token is configured,
+        because catalogue calls then never touch the merchant's grant.
+        """
+        if self.platform_catalog_configured():
+            return False
+        connection = await self.connections.get_for_tenant()
+        return connection is not None and connection.needs_reconnect
 
     async def complete_connection(self, *, code: str, state_token: str) -> AliExpressConnection:
         """Exchange the authorization code for tokens and mark the connection live.
@@ -317,21 +338,38 @@ class AliExpressService(BaseService):
         Proactive rather than waiting for a 401, so a long-running sync is not
         interrupted partway through by a token that lapsed mid-run.
 
-        A connection with no refresh token cannot be recovered without the user
-        re-authorising, so it is marked ``EXPIRED`` rather than left looking
-        healthy.
+        **A connection that needs a reconnect is never refreshed again.** Once
+        AliExpress has refused the refresh token, repeating the call cannot
+        succeed; it only spends quota and writes one warning per caller. On
+        the owner's stack that was one refresh call per product on every
+        scheduled sweep. The state is cleared only by the merchant
+        reconnecting (``begin_connection`` resets the row).
+
+        Three outcomes of a failed refresh, deliberately different:
+
+        * the grant was refused (an auth error, or any documented upstream
+          rejection of the refresh call) -> needs reconnect, persisted even if
+          the caller's transaction rolls back;
+        * a transient failure (timeout, 5xx, quota) -> the status is left
+          alone, so a passing outage does not present as a broken connection
+          or drop the tenant from the scheduled health check;
+        * anything else unreadable -> ``ERROR``, as before.
         """
+        if connection.needs_reconnect:
+            raise AliExpressReconnectRequiredError()
+
         margin = settings.aliexpress.token_refresh_margin_seconds
         if not connection.expires_within(margin):
             return connection
 
         if not connection.encrypted_refresh_token:
-            await self._mark_status(
-                connection,
-                IntegrationStatus.EXPIRED,
-                "The access token expired and no refresh token is available.",
-            )
-            return connection
+            if not connection.is_token_expired:
+                # Nothing to refresh with, but the access token still works
+                # for the rest of its life. Cutting it off early would stop
+                # supplier work the token can still do.
+                return connection
+            await self._require_reconnect(connection, reason="no_refresh_token")
+            raise AliExpressReconnectRequiredError()
 
         refresh_token = decrypt(connection.encrypted_refresh_token)
 
@@ -342,14 +380,15 @@ class AliExpressService(BaseService):
                 settings.aliexpress.refresh_url,
                 {"refresh_token": refresh_token, "grant_type": "refresh_token"},
             )
-        except AliExpressAuthError as exc:
-            # The grant was revoked or the credentials changed. Not recoverable
-            # automatically — the user must reconnect.
-            await self._mark_status(connection, IntegrationStatus.EXPIRED, exc.message)
-            raise
         except AliExpressError as exc:
-            # Transient. Leave the status alone so a passing outage does not
-            # present as a broken connection.
+            if exc.retryable:
+                await self.connections.update(connection, last_error=exc.message[:512])
+                raise
+            if isinstance(exc, AliExpressAuthError) or exc.upstream_code:
+                await self._require_reconnect(connection, reason=exc.upstream_code or exc.code)
+                if isinstance(exc, AliExpressReconnectRequiredError):
+                    raise
+                raise AliExpressReconnectRequiredError(upstream_code=exc.upstream_code) from exc
             await self._mark_error(connection, exc.message)
             raise
 
@@ -422,6 +461,54 @@ class AliExpressService(BaseService):
     ) -> None:
         await self.connections.update(
             connection, status=status, last_error=(error or "")[:512] or None
+        )
+
+    async def _require_reconnect(self, connection: AliExpressConnection, *, reason: str) -> None:
+        """Mark the connection as needing a reconnect, durably.
+
+        Every caller raises straight after this, and both the request
+        dependency and ``transaction()`` roll back on an exception. A status
+        written only in the caller's session would therefore be discarded,
+        and the next product would try the same dead refresh token again:
+        that is the loop this method exists to break.
+
+        So the row is updated on an independent connection first and
+        committed there, and only then in this session (so the caller's own
+        commit, if it happens, agrees). The order matters: writing here first
+        would take the row lock and the independent update would wait on it
+        forever. ``lock_timeout`` bounds the one remaining case, a caller
+        that already changed this row earlier in its transaction.
+
+        Best-effort: failing to persist the state must not replace the
+        reconnect error the merchant can act on with a database error.
+
+        The stored message is ours (the exception catalogue), never upstream
+        text. ``reason`` is the upstream or internal code, for the log only.
+        """
+        message = AliExpressReconnectRequiredError.message[:512]
+        durable_session = session_factory()
+        try:
+            await AliExpressConnectionRepository(durable_session).mark_needs_reconnect(
+                connection.id, message=message, lock_timeout_ms=3000
+            )
+            await durable_session.commit()
+        except Exception:
+            self.logger.error(
+                "aliexpress_reconnect_state_not_persisted_durably",
+                connection_id=str(connection.id),
+                exc_info=True,
+            )
+        finally:
+            await durable_session.close()
+
+        await self._mark_status(connection, IntegrationStatus.EXPIRED, message)
+        # The one line per transition. Later callers are refused without a
+        # network call and log nothing here.
+        self.logger.warning(
+            "aliexpress_reconnect_required",
+            tenant_id=str(connection.tenant_id),
+            connection_id=str(connection.id),
+            reason=reason,
         )
 
     async def _mark_error(self, connection: AliExpressConnection, error: str | None) -> None:

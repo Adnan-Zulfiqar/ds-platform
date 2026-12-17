@@ -198,6 +198,36 @@ test.describe("Home — needs attention", () => {
     await expectNoHorizontalOverflow(page);
     await shoot(page, "desktop-light-attention");
   });
+
+  test("a refused AliExpress authorization says reconnect even before the token's own expiry", async ({ page }) => {
+    // The server marks the connection `expired` as soon as AliExpress refuses
+    // the refresh token; the access token's expiry time may still be ahead.
+    const scenario = attentionScenario();
+    await mockHomeApi(page, {
+      ...scenario,
+      aliexpress: {
+        connected: false,
+        connection: {
+          ...scenario.aliexpress.connection!,
+          status: "expired",
+          isTokenExpired: false,
+          lastError:
+            "AliExpress no longer accepts the saved authorization. Reconnect AliExpress in Settings > Integrations to resume supplier sync, orders and tracking.",
+        },
+      },
+    });
+    await page.goto("/dashboard");
+
+    const list = page.getByTestId("attention-list");
+    await expect(list.getByRole("listitem").first()).toContainText("AliExpress needs attention");
+    await expect(list).toContainText("Authorization expired. Reconnect to keep importing and syncing.");
+    await expect(list.getByRole("link", { name: /Open Integrations: AliExpress/ })).toHaveAttribute(
+      "href",
+      "/settings/integrations",
+    );
+    await expect(page.getByTestId("next-step")).toHaveAttribute("data-rule", "connect-aliexpress");
+    await expect(page.getByTestId("next-step")).toContainText("Reconnect AliExpress");
+  });
 });
 
 test.describe("Home — empty workspace", () => {

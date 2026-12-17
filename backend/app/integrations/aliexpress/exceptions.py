@@ -110,6 +110,28 @@ class AliExpressTokenExpiredError(AliExpressAuthError):
     message = "The AliExpress access token has expired."
 
 
+class AliExpressReconnectRequiredError(AliExpressAuthError):
+    """The saved authorization is dead; only the merchant reconnecting fixes it.
+
+    Raised when AliExpress rejects the refresh token (live: ``IllegalRefreshToken``
+    on ``/auth/token/refresh``) and, from then on, **without a network call**
+    for as long as the connection stays marked as needing a reconnect. The
+    owner's stack showed why the second half matters: every scheduled product
+    refresh repeated the same doomed refresh call, one per product.
+
+    Callers that sweep many products treat this as "stop this tenant's
+    AliExpress work for this run", not as a per-product failure.
+    """
+
+    code = "aliexpress_reconnect_required"
+    message = (
+        "AliExpress no longer accepts the saved authorization. Reconnect "
+        "AliExpress in Settings > Integrations to resume supplier sync, orders "
+        "and tracking."
+    )
+    status_code = 409
+
+
 class AliExpressNotConnectedError(AliExpressError):
     """No usable merchant connection exists for this tenant.
 
@@ -206,6 +228,7 @@ __all__ = [
     "AliExpressOAuthStateError",
     "AliExpressProductUnavailableError",
     "AliExpressRateLimitError",
+    "AliExpressReconnectRequiredError",
     "AliExpressResponseError",
     "AliExpressShipToProhibitedError",
     "AliExpressTimeoutError",

@@ -391,6 +391,16 @@ class ProductImportService(BaseService):
                 **values,
             )
 
+        if existing.status is ProductStatus.UNAVAILABLE:
+            # The one exception to "status is preserved": `unavailable` means
+            # "the supplier could not return this product". It just did, so
+            # the flag is stale. Left in place it never cleared (nothing else
+            # resets it) and kept the product out of the inventory sync, which
+            # only lists draft and active products. Back to draft, the
+            # reviewed-before-live default, because the status it held before
+            # it was flagged is not recorded.
+            existing.status = ProductStatus.DRAFT
+
         for field in self._SYNCED_FIELDS:
             supplier_field = f"supplier_{field}"
             if getattr(existing, field) == getattr(existing, supplier_field):
