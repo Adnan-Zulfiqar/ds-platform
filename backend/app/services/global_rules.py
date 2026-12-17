@@ -67,6 +67,7 @@ _PRICING_SNAPSHOT_FIELDS = (
     "compare_at_percent",
     "shipping_cost_handling",
     "applies_to_new_imports",
+    "assume_zero_shipping_when_unknown",
     "tiers",
     "currency",
     "is_active",

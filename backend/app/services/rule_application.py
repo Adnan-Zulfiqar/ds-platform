@@ -178,6 +178,26 @@ class VariantOutcome:
     def can_apply(self) -> bool:
         return self.calculation.price is not None and not self.calculation.needs_review
 
+    def write_to(self, variant: ProductVariant) -> None:
+        """Write the price together with the currency it was computed in.
+
+        The one place a rule writes a variant price. The two writers that
+        used to do it by hand (import and bulk apply) set ``sell_price``
+        and left ``sell_price_currency`` empty, so WooCommerce refused
+        every rule-priced draft as a currency mismatch and Shopify refused
+        it as priced in an unrecorded currency.
+
+        A rule does no FX (see ``_price``): the price is in the currency
+        of the cost it was built from, which is what the landed cost
+        carries. That is recorded as-is, never the store's currency, so
+        a channel selling in another currency still refuses the price
+        instead of sending a USD number as GBP.
+        """
+        variant.sell_price = self.calculation.price
+        variant.compare_at_price = self.calculation.compare_at
+        currency = self.calculation.landed.currency
+        variant.sell_price_currency = currency.strip().upper() if currency else None
+
 
 @dataclass(frozen=True, slots=True)
 class ProductOutcome:
@@ -212,6 +232,16 @@ class ProductOutcome:
     @property
     def needs_review(self) -> bool:
         return bool(self.review_reasons) or any(v.calculation.needs_review for v in self.variants)
+
+    @property
+    def assumptions(self) -> tuple[str, ...]:
+        """Everything any priced figure here took on trust, once each."""
+        return tuple(
+            dict.fromkeys(
+                list(self.calculation.assumptions)
+                + [a for v in self.variants for a in v.calculation.assumptions]
+            )
+        )
 
     @property
     def can_apply(self) -> bool:
@@ -353,6 +383,11 @@ class DraftPricingService(BaseService):
                 + [r for v in outcome.variants for r in v.review_reasons]
             )
         )
+        # Only when this outcome is the one being written. A held or
+        # published draft keeps its old price, and the old price keeps
+        # whatever it assumed.
+        if outcome.can_apply:
+            product.pricing_assumptions = list(outcome.assumptions)
 
 
 @dataclass(slots=True)
@@ -439,7 +474,23 @@ def draft_query(tenant_id: uuid.UUID, selection: DraftSelectionFilter) -> Select
             query.where(~published.exists())
             .where(Product.needs_review.is_(False))
             .where(Product.cost_price_min.is_not(None))
-            .where(Product.shipping_cost.is_not(None))
+            # A draft with no freight figure is only "safe" when some rule
+            # could price it anyway. Which rule governs a given draft is
+            # resolved per product, not here, so this is deliberately the
+            # loosest true statement: it widens what select-all hands the
+            # worker, and the worker still prices each draft under its own
+            # rule and holds the ones that rule refuses.
+            .where(
+                or_(
+                    Product.shipping_cost.is_not(None),
+                    select(PricingRule.id)
+                    .where(PricingRule.tenant_id == tenant_id)
+                    .where(PricingRule.deleted_at.is_(None))
+                    .where(PricingRule.is_active.is_(True))
+                    .where(PricingRule.assume_zero_shipping_when_unknown.is_(True))
+                    .exists(),
+                )
+            )
             .where(Product.currency.is_not(None))
         )
     return query
@@ -1391,8 +1442,7 @@ class RuleApplicationService(BaseService):
                     )
                     continue
                 variant = next(v for v in variants if v.id == variant_outcome.variant_id)
-                variant.sell_price = variant_outcome.calculation.price
-                variant.compare_at_price = variant_outcome.calculation.compare_at
+                variant_outcome.write_to(variant)
                 self._record(
                     application,
                     product.id,

@@ -106,6 +106,10 @@ def convert_currency(
 #: frontend needs to map each to a specific "here is what to do" instruction.
 REVIEW_SUPPLIER_COST_UNKNOWN = "supplier_cost_unknown"
 REVIEW_SHIPPING_COST_UNKNOWN = "shipping_cost_unknown"
+#: Not a review reason: the price stands. Recorded when a rule that opts in
+#: priced a product whose freight cost the supplier never reported, so every
+#: surface showing that price can say what it left out.
+ASSUMED_ZERO_SHIPPING = "shipping_assumed_zero"
 REVIEW_SUPPLIER_CURRENCY_UNKNOWN = "supplier_currency_unknown"
 REVIEW_FX_UNAVAILABLE = "fx_rate_unavailable"
 REVIEW_NO_SHIPPING_MATCH = "no_shipping_method_matches"
@@ -177,6 +181,10 @@ class LandedCost:
     #: Set when shipping is billed to the customer separately rather than
     #: folded into the item price.
     separate_shipping_charge: Decimal | None = None
+    #: What this figure took on trust instead of knowing. Kept apart from
+    #: ``review_reasons`` because those withhold the price; an assumption
+    #: the merchant opted into lets it through and has to travel with it.
+    assumptions: tuple[str, ...] = ()
 
     @property
     def needs_review(self) -> bool:
@@ -200,8 +208,16 @@ def landed_cost(
     exists only so the arithmetic can proceed far enough to show the merchant
     a partial breakdown -- the accompanying review reason is what stops that
     figure being treated as a price.
+
+    The one exception is a rule with ``assume_zero_shipping_when_unknown``
+    on (owner decision 2026-12-17). AliExpress product detail carries no
+    freight figure, so without it no import is ever priced by a rule. The
+    merchant who turns it on accepts that real shipping comes out of the
+    margin; the zero is then a stated assumption rather than a refusal, and
+    it is recorded in ``assumptions`` so it is never mistaken for a quote.
     """
     reasons: list[str] = []
+    assumptions: list[str] = []
 
     item = product.cost_price_min
     if item is None:
@@ -210,7 +226,10 @@ def landed_cost(
 
     shipping = shipping_cost if shipping_cost is not None else product.shipping_cost
     if shipping is None:
-        reasons.append(REVIEW_SHIPPING_COST_UNKNOWN)
+        if rule is not None and rule.assume_zero_shipping_when_unknown:
+            assumptions.append(ASSUMED_ZERO_SHIPPING)
+        else:
+            reasons.append(REVIEW_SHIPPING_COST_UNKNOWN)
         shipping = Decimal("0")
 
     currency = product.currency
@@ -247,6 +266,7 @@ def landed_cost(
         handling=handling,
         review_reasons=tuple(reasons),
         separate_shipping_charge=separate,
+        assumptions=tuple(assumptions),
     )
 
 
@@ -455,6 +475,11 @@ class PriceCalculation:
     @property
     def needs_review(self) -> bool:
         return bool(self.review_reasons)
+
+    @property
+    def assumptions(self) -> tuple[str, ...]:
+        """Read from the landed cost so the two can never disagree."""
+        return self.landed.assumptions
 
     @property
     def sale_fee(self) -> Decimal | None:
@@ -1173,6 +1198,10 @@ class PricingEngine(BaseService):
             if proposed is None:
                 continue
             variant.sell_price = proposed
+            # This price is the merchant's own, worked out on this screen
+            # with the freight line in front of them. What a rule assumed
+            # for the price it replaces no longer describes anything.
+            product.pricing_assumptions = []
             # The currency this specific write is in — always the *resolved*
             # selling currency for this call, never the supplier's `currency`.
             # Read back later by `_variant_needs_recalculation` to detect a

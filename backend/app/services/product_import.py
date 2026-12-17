@@ -273,6 +273,7 @@ class ProductImportService(BaseService):
             # pricing bug" is the guarantee, not "we listed every bug".
             product.needs_review = True
             product.pricing_review_reasons = [REVIEW_CALCULATION_FAILED]
+            product.pricing_assumptions = []
             product.applied_pricing_rule_id = rule.id
             product.applied_pricing_rule_version = rule.version
             product.pricing_calculated_at = datetime.now(UTC)
@@ -295,8 +296,7 @@ class ProductImportService(BaseService):
                 if not variant_outcome.can_apply:
                     continue
                 variant = next(v for v in variants if v.id == variant_outcome.variant_id)
-                variant.sell_price = variant_outcome.calculation.price
-                variant.compare_at_price = variant_outcome.calculation.compare_at
+                variant_outcome.write_to(variant)
 
         self.logger.info(
             "import_pricing_applied",
@@ -306,6 +306,7 @@ class ProductImportService(BaseService):
             priced=outcome.can_apply,
             needs_review=outcome.needs_review,
             review_reasons=list(product.pricing_review_reasons),
+            assumptions=list(product.pricing_assumptions),
         )
 
     async def retry_import(

@@ -96,6 +96,9 @@ class PricingRuleWrite(_ScopedRuleBase):
     compare_at_percent: Decimal | None = _PERCENT
     shipping_cost_handling: ShippingCostHandling = ShippingCostHandling.INCLUDE_IN_PRICE
     applies_to_new_imports: bool = True
+    #: Off unless the merchant asks: pricing without a freight figure is a
+    #: decision about their margin, never a default.
+    assume_zero_shipping_when_unknown: bool = False
     tiers: list[dict[str, Any]] = Field(default_factory=list)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
     is_active: bool = True
@@ -253,6 +256,7 @@ class PricingRuleRead(CamelCaseModel):
     compare_at_percent: Decimal | None
     shipping_cost_handling: ShippingCostHandling
     applies_to_new_imports: bool
+    assume_zero_shipping_when_unknown: bool
     tiers: list[dict[str, Any]]
     currency: str | None
     is_active: bool
@@ -346,6 +350,8 @@ class PreviewResponse(CamelCaseModel):
     rounding: PriceRounding
     needs_review: bool
     review_reasons: list[str]
+    #: What the figures above took on trust, e.g. ``shipping_assumed_zero``.
+    assumptions: list[str] = Field(default_factory=list)
 
 
 class StockSettingsRead(CamelCaseModel):

@@ -36,7 +36,7 @@ from app.core.context import set_tenant_id
 from app.integrations.aliexpress import service as service_module
 from app.integrations.woocommerce import client as woo
 from app.models.category_import import CategoryImportItem
-from app.models.product import Product
+from app.models.product import Product, ProductVariant
 from app.models.shopify import StoreListing
 from app.services import product_import as import_module
 from app.tasks import category_import as tasks
@@ -195,14 +195,13 @@ DRAFT_PRICE = Decimal("7.95")
 def priced(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand in for an import that leaves the draft with a selling price.
 
-    **No import does that today.** ``aliexpress.ds.product.get`` carries no
-    freight quote, the pricing calculation refuses to price without one, and
-    a rule-applied price would not carry the variant's selling currency
-    either; the only thing that writes both is the merchant's Pricing tab.
-    WooCommerce publishing needs both. So the tests of the *upload* leg give
-    every imported variant a price in the store's currency here, in place of
-    the rule step, and change nothing else about the import.
-    ``TestWithoutAFreightQuote`` runs the real step.
+    ``aliexpress.ds.product.get`` carries no freight quote, and a pricing
+    rule refuses to price without one unless the merchant turned on
+    "treat unknown shipping as zero". The tests of the *upload* leg are
+    not about that choice, so they give every imported variant a price in
+    the store's currency here, in place of the rule step, and change
+    nothing else about the import. ``TestWithoutAFreightQuote`` runs the
+    real step both ways, with no stand-in.
     """
 
     async def price(self: Any, product: Product) -> None:
@@ -216,7 +215,7 @@ def priced(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def workspace(
-    client: AsyncClient, *, pricing_rule: bool = True
+    client: AsyncClient, *, pricing_rule: bool = True, assume_zero_shipping: bool = False
 ) -> tuple[dict[str, Any], dict[str, str], str]:
     owner = await register(client)
     headers = auth_header(owner)
@@ -240,6 +239,7 @@ async def workspace(
                 "scope": "global",
                 "strategy": "percentage_markup",
                 "markupPercent": "50",
+                "assumeZeroShippingWhenUnknown": assume_zero_shipping,
             },
             headers=headers,
         )
@@ -727,3 +727,35 @@ class TestWithoutAFreightQuote:
         assert item["productId"] is not None
         assert item["errorMessage"]
         assert shop.products == {}
+
+    async def test_a_rule_that_assumes_zero_shipping_gets_it_uploaded(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        supplier: Supplier,
+        shop: UsdWoo,
+        queued: list[tuple[str, str]],
+        worker: None,
+    ) -> None:
+        """The whole path with nothing standing in for the pricing step:
+        the rule prices the import from its item cost alone, stamps the
+        selling currency, and WooCommerce accepts the price."""
+        owner, headers, store_id = await workspace(client, assume_zero_shipping=True)
+        batch = await start(client, headers, store_id, ONE_VARIANT)
+
+        await run(owner, batch["batchId"])
+
+        item = (await progress(client, headers, batch["batchId"]))["items"][0]
+        assert item["state"] == "uploaded", item
+        variant = (
+            await db_session.execute(
+                sa.select(ProductVariant).where(
+                    ProductVariant.product_id == uuid.UUID(item["productId"])
+                )
+            )
+        ).scalar_one()
+        assert variant.cost_price is not None
+        assert variant.sell_price == (variant.cost_price * Decimal("1.5")).quantize(Decimal("0.01"))
+        assert variant.sell_price_currency == "USD"
+        [listed] = shop.products.values()
+        assert Decimal(listed["regular_price"]) == variant.sell_price

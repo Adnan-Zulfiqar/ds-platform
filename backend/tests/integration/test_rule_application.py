@@ -740,3 +740,91 @@ class TestApplicationAccessAndLifecycle:
             APPLY, json={"productIds": [], "idempotencyKey": "empty"}, headers=headers
         )
         assert response.status_code == 422
+
+
+class TestAssumeZeroShipping:
+    """Preview and bulk apply under a rule that prices without freight."""
+
+    async def test_the_preview_says_what_the_price_assumed(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        headers, tenant_id = await seed_tenant(client)
+        await create_rule(client, headers, assumeZeroShippingWhenUnknown=True)
+        await seed_draft(db_session, tenant_id, shipping=None)
+
+        item = (await client.get(IMPACT, headers=headers)).json()["items"][0]
+
+        assert Decimal(item["proposedPrice"]) == Decimal("15")
+        assert item["canApply"] is True
+        assert item["needsReview"] is False
+        assert item["assumptions"] == ["shipping_assumed_zero"]
+
+    async def test_without_the_option_the_same_draft_is_held(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        headers, tenant_id = await seed_tenant(client)
+        await create_rule(client, headers)
+        await seed_draft(db_session, tenant_id, shipping=None)
+
+        item = (await client.get(IMPACT, headers=headers)).json()["items"][0]
+
+        assert item["proposedPrice"] is None
+        assert item["reviewReasons"] == ["shipping_cost_unknown"]
+        assert item["assumptions"] == []
+
+    async def test_select_all_safe_covers_a_draft_the_rule_can_now_price(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        headers, tenant_id = await seed_tenant(client)
+        await seed_draft(db_session, tenant_id, shipping=None)
+        rule = await create_rule(client, headers)
+        before = (await client.get(IMPACT, headers=headers)).json()["selectableTotal"]
+
+        changed = await client.patch(
+            f"{BASE}/pricing/{rule['id']}",
+            json={
+                "name": rule["name"],
+                "scope": "global",
+                "strategy": "percentage_markup",
+                "markupPercent": "50",
+                "assumeZeroShippingWhenUnknown": True,
+            },
+            headers=headers,
+        )
+        assert changed.status_code == 200, changed.text
+        after = (await client.get(IMPACT, headers=headers)).json()["selectableTotal"]
+
+        assert (before, after) == (0, 1)
+
+    async def test_applying_writes_the_price_its_currency_and_the_assumption(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        headers, tenant_id = await seed_tenant(client)
+        await create_rule(client, headers, assumeZeroShippingWhenUnknown=True)
+        product = await seed_draft(db_session, tenant_id, shipping=None)
+        variant = ProductVariant(
+            tenant_id=tenant_id,
+            product_id=product.id,
+            external_variant_id="sku-zero",
+            cost_price=Decimal("10.00"),
+            currency="USD",
+        )
+        db_session.add(variant)
+        await db_session.flush()
+
+        body = await apply_and_run(
+            client,
+            monkeypatch,
+            headers,
+            tenant_id,
+            productIds=[str(product.id)],
+            idempotencyKey="zero-shipping",
+        )
+
+        assert body["appliedCount"] == 1
+        await db_session.refresh(product)
+        await db_session.refresh(variant)
+        assert product.sell_price == Decimal("15.0000")
+        assert product.pricing_assumptions == ["shipping_assumed_zero"]
+        assert variant.sell_price == Decimal("15.0000")
+        assert variant.sell_price_currency == "USD"

@@ -215,6 +215,13 @@ class PricingRule(TenantScopedBase):
     applies_to_new_imports: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
     )
+    #: Opt-in, off by default (owner decision 2026-12-17). When the supplier
+    #: reported no freight cost the rule normally refuses to price; with this
+    #: on it prices as if shipping were zero, and whatever shipping really
+    #: costs comes out of the merchant's margin. A known quote is always used.
+    assume_zero_shipping_when_unknown: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     #: Bumped on every material change. Stamped onto each `PriceChange` so a
     #: historical price can be traced to the arithmetic that produced it.
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
