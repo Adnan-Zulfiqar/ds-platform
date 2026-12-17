@@ -10,6 +10,41 @@ production release.
 
 ## [Unreleased]
 
+### Added - WooCommerce variable products (2026-12-17, owner decision)
+
+A draft with several enabled variants now publishes to WooCommerce as a
+variable product instead of being blocked. Detail and limits:
+`docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md`.
+
+- The parent carries the attributes (from the AliExpress options kept in each
+  variant's label); each enabled variant is a variation with its own price,
+  stock (through the stock setting), SKU `dpv-<variant id>` and, on create,
+  image. Written through `/products/{id}/variations/batch`.
+- **A draft with one enabled variant is a simple product, exactly as before.**
+- Republishing updates the same parent and variations (matched by SKU) and
+  never duplicates. A disabled or removed variant's variation is switched
+  off (`private`), not deleted; variations added in WordPress are untouched.
+- The price and stock push updates each variation and honours the store's
+  two sync switches.
+- `asDraft` works: the parent stays a WooCommerce draft.
+- Readiness for WooCommerce no longer has the one-variant blocker
+  (`woocommerce_multiple_variants` is gone); every enabled variant needs a
+  price in the store's currency. **eBay is unchanged** and still takes one.
+- The category batch import therefore uploads multi-variant products.
+- A WooCommerce order line for a variation is linked to the exact variant
+  sold (by the variation's SKU), not just the product.
+- No schema change: the variation ids live in the existing
+  `store_listings.external_variant_map`.
+- **Known limitations.** Attributes are per product, not site-wide
+  WooCommerce attributes, and fall back to a single `Option` attribute when
+  the labels are not unambiguous. Images are sent on create only. A variant
+  enabled after a publish reaches the store at the next publish, not through
+  the price/stock push.
+- **Verified:** unit and integration tests against an in-memory store that
+  follows the REST API v3 variations endpoints. **Not verified: any real
+  WooCommerce site.** What a live store does with these requests is unknown
+  until the owner publishes one multi-variant product to a test site.
+
 ### Added - Pricing rules can treat unknown shipping as zero (2026-12-17, owner decision)
 
 AliExpress's product answer carries no freight cost, and a pricing rule

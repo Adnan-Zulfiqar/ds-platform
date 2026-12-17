@@ -345,15 +345,16 @@ WooCommerce store. Other channels are out of scope until it works.
 | 4 | Import for a WooCommerce store uses the store's verified currency; a dead token no longer flags products unavailable | Built (same branch) |
 | 5 | Category to WooCommerce batch import: 25 per page, up to 25 per upload, as WooCommerce drafts ([docs/CATEGORY_BATCH_IMPORT.md](docs/CATEGORY_BATCH_IMPORT.md)) | Built, **category listing unverified live** (`feat/category-batch-import`, migration 0059) |
 | 6 | Pricing rules can treat unknown shipping as zero (opt-in, off by default); rule-set prices record their currency | Built (`feat/pricing-assume-zero-shipping`, migration 0060) |
+| 7 | WooCommerce variable products: several variants publish as a parent plus one variation each; republish and the price/stock push update them in place ([docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md](docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md)) | Built, **not tried on a real WooCommerce site** (`feat/woocommerce-variable-products`, no migration) |
 
 Not verified live: AliExpress token refresh and a real WooCommerce store.
 
 Owner decisions of 2026-12-17: unknown shipping is treated as zero when a
 rule opts in (step 6), and multi-variant products go to WooCommerce as
-variable products (next). Until the second lands, the batch uploads a
-product only when it has one enabled variant; with step 6's option on, a
-single-variant import is priced and uploaded with no manual step.
-Open: WooCommerce variable products (one variant only today), and
+variable products (step 7). With step 6's option on, an import of any
+number of variants is priced and uploaded as a WooCommerce draft with no
+manual step. The first real run on a test site is the owner's.
+Open: a real freight source, site-wide WooCommerce attributes, and
 `order_sync_enabled` plus the Shopify/eBay side of the sync switches.
 
 ## Track F — supplier auto-ordering and tracking sync (D-017)

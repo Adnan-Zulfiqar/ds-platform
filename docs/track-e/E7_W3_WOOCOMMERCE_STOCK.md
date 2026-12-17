@@ -16,8 +16,22 @@ WooCommerce product is updated with **absolute** values: `regular_price`,
 Because the values are absolute, a task that runs twice (at-least-once
 delivery) sends the same numbers twice and nothing drifts.
 
+**A variable product is updated variation by variation** (2026-12-17). A
+listing with a variation map was published as a variable product, and the
+push is one `POST /products/{id}/variations/batch` carrying an `update` per
+variation with that variant's own price and stock. The sync switches apply
+to each update the same way. It writes only variations the last publish
+recorded:
+
+- a variant enabled since then is not on the store yet and waits for the
+  next publish, which is what creates variations;
+- a variant disabled or removed since then is sent stock 0 (when stock sync
+  is on), so it stops selling at once; the next publish switches it off.
+
 - **Recorded on the listing (ERROR, with the reason):**
-  - several variants;
+  - a simple listing whose draft has since gained variants ("publish it
+    again");
+  - a refused variation, for example one deleted in WordPress;
   - no price;
   - the wrong currency;
   - the store's own refusal;
@@ -94,6 +108,12 @@ publishing again.
   - price off not failing the stock over a currency mismatch;
   - a publish still sending both with the switches off;
   - the switches being set through `PATCH /stores/{id}`.
+- `tests/integration/test_woocommerce_variable_products.py` covers the
+  variation push: each variation's own price and stock, idempotent on a
+  repeat; price off, stock off and both off; a variant disabled since the
+  publish going to stock 0; a variant enabled since waiting for a publish;
+  a variation deleted in WordPress recorded on the listing; a wrong
+  currency sending nothing.
 - `frontend/tests/e2e/woocommerce-connect.spec.ts` checks the switches on
   the card (mocked API): each change sends one field, the box shows the
   server's value, and a member cannot change them.

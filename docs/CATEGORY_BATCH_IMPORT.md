@@ -29,9 +29,9 @@ owner or admin can upload.
 ## Read this second: what a batch does today
 
 A batch imports every chosen product as a DropPilot draft and then uploads it
-to WooCommerce as a WooCommerce draft **if the draft has a selling price in
-the store's currency and one enabled variant**. A product that fails either
-is held, and says why.
+to WooCommerce as a WooCommerce draft **if every enabled variant has a
+selling price in the store's currency**. A product that does not is held,
+and says why.
 
 1. **The selling price depends on one pricing-rule option.**
    `aliexpress.ds.product.get` carries no freight quote, and a pricing rule
@@ -49,14 +49,17 @@ is held, and says why.
    conversion: it prices in the currency of the supplier cost. The import
    asks AliExpress for the store's currency, so the two normally agree. When
    they do not, the upload is held with `selling_currency_mismatch`.
-3. **One variant only.** WooCommerce publishing takes a product with one
-   enabled variant (`woocommerce_multiple_variants`). Most AliExpress
-   listings have several. WooCommerce variable products are the next piece
-   of work.
+3. **Several variants are uploaded as a variable product** (owner decision
+   2026-12-17): one WooCommerce variation per enabled variant, each with its
+   own price, stock, SKU and image, and the colour/size options as the
+   product's attributes. A one-variant product is a simple product, as
+   before. Detail and limits: `docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md`.
+   Every variant the import brings in is enabled, so every one must be
+   priced; a rule prices them all or holds the draft.
 
-A held product is still imported, so the merchant can open the draft, set a
-price in the Pricing tab, leave one variant enabled, and use "Save as a
-WooCommerce draft" in Review & publish.
+A held product is still imported, so the merchant can open the draft, set
+prices in the Pricing tab (or disable the variants they do not want), and
+use "Save as a WooCommerce draft" in Review & publish.
 
 Fixed with the option: a rule that priced a variant (at import or through
 "apply rules to drafts") wrote `sell_price` and no `sell_price_currency`, so
