@@ -224,3 +224,140 @@ async def test_publishing_switched_off_for_the_workspace_is_refused(
     )
     assert response.status_code != 200
     assert "publishing_disabled" in response.text
+
+
+# --- The store's own sync switches ------------------------------------------
+
+
+async def switches(db_session: AsyncSession, store_id: str, *, price: bool, stock: bool) -> None:
+    await db_session.execute(
+        sa.update(Store)
+        .where(Store.id == uuid.UUID(store_id))
+        .values(pricing_sync_enabled=price, inventory_sync_enabled=stock)
+    )
+
+
+async def change_price_and_stock(db_session: AsyncSession, product_id: uuid.UUID) -> None:
+    await db_session.execute(
+        sa.update(Product)
+        .where(Product.id == product_id)
+        .values(sell_price=Decimal("14.00"), stock_quantity=3)
+    )
+
+
+async def test_both_switches_off_sends_nothing_and_leaves_the_listing_alone(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    _, product_id, store_id = await published(client, db_session)
+    await switches(db_session, store_id, price=False, stock=False)
+    await change_price_and_stock(db_session, product_id)
+    before = await listing_for(db_session, product_id)
+    synced_at = before.last_synced_at
+    shop.calls.clear()
+
+    outcome = await WooCommercePriceQuantitySync(db_session).push(product_id)
+
+    assert (outcome.synced, outcome.failed) == (0, 0)
+    assert shop.calls == []
+    [remote] = shop.products.values()
+    assert remote["regular_price"] == "12.50" and remote["stock_quantity"] == 7
+    after = await listing_for(db_session, product_id)
+    assert after.status is ListingSyncStatus.SYNCED and after.last_synced_at == synced_at
+
+
+async def test_price_sync_off_sends_stock_only(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    _, product_id, store_id = await published(client, db_session)
+    await switches(db_session, store_id, price=False, stock=True)
+    await change_price_and_stock(db_session, product_id)
+    shop.writes.clear()
+
+    outcome = await WooCommercePriceQuantitySync(db_session).push(product_id)
+
+    assert (outcome.synced, outcome.failed) == (1, 0)
+    assert shop.writes == [{"manage_stock": True, "stock_quantity": 3}]
+    [remote] = shop.products.values()
+    assert remote["regular_price"] == "12.50"
+
+
+async def test_stock_sync_off_sends_price_only(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    _, product_id, store_id = await published(client, db_session)
+    await switches(db_session, store_id, price=True, stock=False)
+    await change_price_and_stock(db_session, product_id)
+    shop.writes.clear()
+
+    outcome = await WooCommercePriceQuantitySync(db_session).push(product_id)
+
+    assert (outcome.synced, outcome.failed) == (1, 0)
+    assert shop.writes == [{"regular_price": "14.00"}]
+    [remote] = shop.products.values()
+    assert remote["stock_quantity"] == 7
+
+
+async def test_price_sync_off_does_not_fail_the_stock_over_a_price_problem(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    _, product_id, store_id = await published(client, db_session)
+    await switches(db_session, store_id, price=False, stock=True)
+    await db_session.execute(
+        sa.update(Product).where(Product.id == product_id).values(currency="USD", stock_quantity=2)
+    )
+
+    outcome = await WooCommercePriceQuantitySync(db_session).push(product_id)
+
+    assert (outcome.synced, outcome.failed) == (1, 0)
+    assert next(iter(shop.products.values()))["stock_quantity"] == 2
+
+
+async def test_the_switches_do_not_stop_a_publish_the_merchant_asks_for(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    owner, product_id, store_id = await published(client, db_session)
+    await switches(db_session, store_id, price=False, stock=False)
+    await change_price_and_stock(db_session, product_id)
+
+    response = await client.post(
+        PUBLISH,
+        json={"productId": str(product_id), "storeId": store_id},
+        headers=auth_header(owner),
+    )
+
+    assert response.status_code == 200, response.text
+    [remote] = shop.products.values()
+    assert remote["regular_price"] == "14.00" and remote["stock_quantity"] == 3
+
+
+async def test_the_merchant_can_turn_the_switches_off_through_the_store_api(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    owner, product_id, store_id = await published(client, db_session)
+
+    patched = await client.patch(
+        f"/api/v1/stores/{store_id}",
+        json={"pricingSyncEnabled": False, "inventorySyncEnabled": False},
+        headers=auth_header(owner),
+    )
+
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["pricingSyncEnabled"] is False
+    assert patched.json()["inventorySyncEnabled"] is False
+    set_tenant_id(uuid.UUID(str(owner["identity"]["tenant"]["id"])))
+    await change_price_and_stock(db_session, product_id)
+    shop.calls.clear()
+    outcome = await WooCommercePriceQuantitySync(db_session).push(product_id)
+    assert outcome.synced == 0 and shop.calls == []

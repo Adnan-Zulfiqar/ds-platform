@@ -14,6 +14,7 @@ import {
   useConnectWooCommerce,
   useDisconnectWooCommerce,
   useImportWooCommerceOrders,
+  useUpdateWooCommerceSync,
   useWooCommerceStores,
 } from "@/services/integrations";
 
@@ -24,8 +25,12 @@ import {
  * them from state as soon as the request finishes.
  *
  * Publishing happens from Review & publish (W2), and price and stock follow
- * automatically (W3). Orders are pulled on demand here (W4a); live order
- * webhooks are a later stage.
+ * automatically (W3) while the store's two sync switches are on. Orders are
+ * pulled on demand here (W4a); live order webhooks are a later stage.
+ *
+ * The switches are the server's `pricingSyncEnabled` / `inventorySyncEnabled`
+ * on the store. They are shown from the query, never from local state, so
+ * what is ticked is what the server will do.
  */
 export function WooCommerceCard() {
   const { hasRole } = useAuth();
@@ -34,6 +39,7 @@ export function WooCommerceCard() {
   const connect = useConnectWooCommerce();
   const disconnect = useDisconnectWooCommerce();
   const importOrders = useImportWooCommerceOrders();
+  const updateSync = useUpdateWooCommerceSync();
   const [imported, setImported] = useState<{ storeId: string; text: string } | null>(null);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ name: "", siteUrl: "", consumerKey: "", consumerSecret: "" });
@@ -62,7 +68,7 @@ export function WooCommerceCard() {
     <ChannelCard
       id="woocommerce"
       name="WooCommerce"
-      description="Link a WooCommerce store with REST API keys. Publish from Review & publish; price and stock then follow your edits."
+      description="Link a WooCommerce store with REST API keys. Publish from Review & publish; price and stock then follow your edits while the store's sync switches are on."
       state={state}
       readOnly={!canManage}
       readOnlyHint="Only owners and admins can connect stores."
@@ -72,7 +78,7 @@ export function WooCommerceCard() {
         {(stores.data ?? []).length > 0 && (
           <ul className="divide-y rounded-lg border" data-testid="woocommerce-stores">
             {(stores.data ?? []).map((store) => (
-              <li key={store.id} className="flex items-center gap-3 p-3">
+              <li key={store.id} className="flex flex-wrap items-center gap-3 p-3">
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-medium">{store.name}</p>
                   <p className="truncate text-muted-foreground">
@@ -83,6 +89,52 @@ export function WooCommerceCard() {
                       {imported.text}
                     </p>
                   )}
+                  <fieldset
+                    className="mt-2 space-y-1"
+                    id={`woocommerce-sync-${store.id}`}
+                    data-testid="woocommerce-sync"
+                    disabled={!canManage || updateSync.isPending}
+                  >
+                    <legend className="sr-only">Automatic updates for {store.name}</legend>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4"
+                        checked={store.pricingSyncEnabled}
+                        onChange={(e) =>
+                          updateSync.mutate({
+                            storeId: store.id,
+                            pricingSyncEnabled: e.target.checked,
+                          })
+                        }
+                      />
+                      Keep prices updated
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4"
+                        checked={store.inventorySyncEnabled}
+                        onChange={(e) =>
+                          updateSync.mutate({
+                            storeId: store.id,
+                            inventorySyncEnabled: e.target.checked,
+                          })
+                        }
+                      />
+                      Keep stock updated
+                    </label>
+                    <p className="text-muted-foreground">
+                      {store.pricingSyncEnabled || store.inventorySyncEnabled
+                        ? "When a switch is off, DropPilot stops sending that to this store's products. Publishing a product still sends its price and stock once."
+                        : "DropPilot will not change prices or stock on this store's products. Publishing a product still sends its price and stock once."}
+                    </p>
+                    {updateSync.isError && updateSync.variables?.storeId === store.id ? (
+                      <p className="text-destructive" role="alert">
+                        Could not save the switch. Try again.
+                      </p>
+                    ) : null}
+                  </fieldset>
                 </div>
                 {canManage && store.status === "connected" && (
                   <Button

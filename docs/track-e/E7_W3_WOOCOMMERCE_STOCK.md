@@ -25,6 +25,36 @@ delivery) sends the same numbers twice and nothing drifts.
 - **Raised, so the Celery task retries with backoff:** the store is
   unreachable or returns a 5xx. The listing is left as it was.
 
+## The store's sync switches (2026-12-17)
+
+Every store has `pricing_sync_enabled` and `inventory_sync_enabled`. They
+were stored and ignored. `WooCommercePriceQuantitySync.push` now reads them
+per listing:
+
+| Price sync | Stock sync | Sent |
+|---|---|---|
+| on | on | `regular_price`, `manage_stock`, `stock_quantity` |
+| off | on | `manage_stock`, `stock_quantity` |
+| on | off | `regular_price` |
+| off | off | nothing; the listing row is not touched |
+
+- **Enforced in the push, not where pushes are queued.** Every trigger
+  (edit, pricing apply, inventory sync, supplier refresh) ends in this one
+  method, so one check covers them all and a new trigger cannot forget it.
+  A push for a switched-off store costs the queries that find the listing
+  and makes no request.
+- **A skipped listing is not a failed one.** Its status, `last_synced_at`
+  and `last_error` stay as they were.
+- **With price sync off, a missing or wrong-currency price does not fail the
+  stock push.** It is not being sent.
+- **Publishing is not gated.** A publish the merchant starts sends price and
+  stock once, whatever the switches say.
+- **Where the merchant sets them:** the WooCommerce card in Settings >
+  Integrations (`PATCH /stores/{id}`, owner or admin). A member sees them
+  read-only.
+
+Not enforced: `order_sync_enabled`, and both switches on Shopify and eBay.
+
 ## Decision: one dispatcher, not a third copy
 
 The after-commit hook `push_price_quantity_after_commit` lived in the eBay
@@ -59,6 +89,14 @@ publishing again.
   - the store's refusal recorded on the listing;
   - an unreachable store raising, with the listing untouched;
   - a product with no listing making no call.
+  - both switches off sending nothing and leaving the listing alone;
+  - price off sending stock only, stock off sending price only;
+  - price off not failing the stock over a currency mismatch;
+  - a publish still sending both with the switches off;
+  - the switches being set through `PATCH /stores/{id}`.
+- `frontend/tests/e2e/woocommerce-connect.spec.ts` checks the switches on
+  the card (mocked API): each change sends one field, the box shows the
+  server's value, and a member cannot change them.
 - `tests/unit/test_channel_price_quantity_dispatch.py` checks that one
   commit queues eBay and WooCommerce once each, that nothing is queued before
   the commit or for an empty list, and that a broker outage is swallowed.
