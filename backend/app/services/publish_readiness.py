@@ -41,6 +41,7 @@ from app.repositories.store import StoreRepository
 from app.services.base import BaseService
 from app.services.feature_flags import CHANNEL_PUBLISHING, FeatureFlagService
 from app.services.import_destination import country_from_store_settings
+from app.services.pricing_engine import ASSUMED_ZERO_SHIPPING
 
 CHANNEL_SHOPIFY = "shopify"
 CHANNEL_EBAY = "ebay"
@@ -77,6 +78,10 @@ CODE_WOOCOMMERCE_MULTIPLE_VARIANTS = "woocommerce_multiple_variants"
 #: 2026-10-12). Replaced the eBay-only ``ebay_title_too_long`` blocker.
 CODE_TITLE_ADJUSTED = "title_adjusted_for_channel"
 CODE_PRICE_MISSING = "price_missing"
+#: A recommendation, never a blocker: the merchant chose to price without
+#: a freight quote, and the publish screen is the last place to remind them
+#: what that price leaves out.
+CODE_PRICE_ASSUMED_ZERO_SHIPPING = "price_assumed_zero_shipping"
 CODE_QUANTITY_MISSING = "quantity_missing"
 
 
@@ -221,6 +226,21 @@ class PublishReadinessService(BaseService):
                     field="images",
                     section="media",
                     action="Go to Media",
+                )
+            )
+        if ASSUMED_ZERO_SHIPPING in (getattr(product, "pricing_assumptions", None) or []):
+            items.append(
+                PublishCheckItem(
+                    code=CODE_PRICE_ASSUMED_ZERO_SHIPPING,
+                    message=(
+                        "This price assumed zero shipping: the supplier gave no "
+                        "freight quote, and your pricing rule is set to price "
+                        "without one. Whatever shipping really costs comes out "
+                        "of your margin."
+                    ),
+                    field="sellPrice",
+                    section="pricing",
+                    action="Go to Pricing",
                 )
             )
         return items

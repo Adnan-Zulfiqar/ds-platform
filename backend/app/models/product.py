@@ -302,6 +302,13 @@ class Product(TenantScopedBase):
         Boolean, nullable=False, default=False, server_default="false"
     )
     pricing_review_reasons: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    #: What the last rule calculation assumed rather than knew, e.g.
+    #: ``shipping_assumed_zero``. Unlike the review reasons these do not hold
+    #: the price back; they are kept so readiness can say what the price
+    #: left out, long after the calculation that made it.
+    pricing_assumptions: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
     warehouse_origin: Mapped[str | None] = mapped_column(String(64), nullable=True)
     requires_shipping: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     hs_code: Mapped[str | None] = mapped_column(String(32), nullable=True)

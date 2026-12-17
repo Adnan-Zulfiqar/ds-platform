@@ -37,6 +37,19 @@ export const REVIEW_REASON_COPY: Record<string, string> = {
   pricing_calculation_failed: "The governing rule could not be evaluated.",
 };
 
+/**
+ * Not review reasons: the price stands. These say what a price left out,
+ * so a merchant who opted in still sees it on every price it produced.
+ */
+export const ASSUMPTION_COPY: Record<string, string> = {
+  shipping_assumed_zero:
+    "This price assumed zero shipping: the supplier reported no shipping cost. Whatever shipping really costs comes out of your margin.",
+};
+
+export function explainAssumption(assumption: string): string {
+  return ASSUMPTION_COPY[assumption] ?? assumption;
+}
+
 export function explainReason(reason: string): string {
   return REVIEW_REASON_COPY[reason] ?? reason;
 }
@@ -175,6 +188,17 @@ export function ImpactRow({
               </span>
             )}
           </div>
+
+          {item.assumptions.length > 0 && !item.published && (
+            <ul
+              className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs"
+              data-testid="impact-assumptions"
+            >
+              {item.assumptions.map((assumption) => (
+                <li key={assumption}>{explainAssumption(assumption)}</li>
+              ))}
+            </ul>
+          )}
 
           {(item.needsReview || item.published) && (
             <div

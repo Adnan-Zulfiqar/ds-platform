@@ -762,3 +762,108 @@ class TestFailClosedAtImport:
             )
         ).scalar_one()
         assert listings == 0
+
+
+class TestAssumeZeroShippingOptIn:
+    """The real mapper, unstubbed, under a rule that prices without freight.
+
+    Owner decision 2026-12-17. This is the first import path that ends in a
+    rule-set price with no stand-in for the supplier's freight figure.
+    """
+
+    async def test_the_option_is_off_unless_asked_for(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, rule = await tenant_with_rule(client, monkeypatch)
+
+        assert rule["assumeZeroShippingWhenUnknown"] is False
+
+    async def test_an_opted_in_rule_prices_an_import_with_no_freight_quote(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        headers, rule = await tenant_with_rule(
+            client, monkeypatch, assumeZeroShippingWhenUnknown=True
+        )
+        assert rule["assumeZeroShippingWhenUnknown"] is True
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        assert product.shipping_cost is None, "the quote is still unknown, and still recorded so"
+        assert product.needs_review is False
+        assert product.pricing_review_reasons == []
+        variants = await variants_of(db_session, str(product.id))
+        assert len(variants) == 12
+        for variant in variants:
+            assert variant.cost_price is not None
+            # Item cost only, +50%: shipping counted as zero.
+            assert variant.sell_price == variant.cost_price * Decimal("1.5")
+        assert product.sell_price == min(v.sell_price for v in variants if v.sell_price)
+
+    async def test_the_draft_records_that_zero_shipping_was_assumed(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        headers, _ = await tenant_with_rule(client, monkeypatch, assumeZeroShippingWhenUnknown=True)
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        assert product.pricing_assumptions == ["shipping_assumed_zero"]
+
+    async def test_a_real_quote_is_used_and_nothing_is_assumed(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        freight(monkeypatch)
+        headers, _ = await tenant_with_rule(client, monkeypatch, assumeZeroShippingWhenUnknown=True)
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        assert product.pricing_assumptions == []
+        assert product.landed_cost == FIXTURE_COST + FIXTURE_SHIPPING
+
+    async def test_every_rule_priced_variant_carries_its_selling_currency(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without it WooCommerce refuses the draft as a currency mismatch
+        and Shopify as priced in an unrecorded currency."""
+        freight(monkeypatch)
+        headers, _ = await tenant_with_rule(client, monkeypatch)
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        variants = await variants_of(db_session, str(product.id))
+        assert all(v.sell_price is not None for v in variants)
+        assert {v.sell_price_currency for v in variants} == {"USD"}
+
+    async def test_a_held_import_stamps_no_currency(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        headers, _ = await tenant_with_rule(client, monkeypatch)
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        variants = await variants_of(db_session, str(product.id))
+        assert {v.sell_price_currency for v in variants} == {None}
+        assert product.pricing_assumptions == []
+
+    async def test_turning_the_option_on_is_a_new_rule_version(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """It changes what the rule charges, so a preview taken before the
+        change must go stale like any other material edit."""
+        headers, rule = await tenant_with_rule(client, monkeypatch)
+
+        updated = await client.patch(
+            f"{RULES}/pricing/{rule['id']}",
+            json={
+                "name": rule["name"],
+                "scope": "global",
+                "strategy": "percentage_markup",
+                "markupPercent": "50",
+                "assumeZeroShippingWhenUnknown": True,
+                "expectedUpdatedAt": rule["updatedAt"],
+            },
+            headers=headers,
+        )
+
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["assumeZeroShippingWhenUnknown"] is True
+        assert updated.json()["version"] == rule["version"] + 1

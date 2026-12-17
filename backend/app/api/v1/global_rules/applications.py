@@ -80,6 +80,7 @@ class PreviewVariantRead(CamelCaseModel):
     margin_percent: Decimal | None
     needs_review: bool
     review_reasons: list[str]
+    assumptions: list[str]
 
 
 class PreviewItemRead(CamelCaseModel):
@@ -110,6 +111,9 @@ class PreviewItemRead(CamelCaseModel):
     can_apply: bool
     needs_review: bool
     review_reasons: list[str]
+    #: What the proposal took on trust (``shipping_assumed_zero``). Shown
+    #: next to the price so a merchant confirms it knowingly.
+    assumptions: list[str]
     variants: list[PreviewVariantRead]
 
 
@@ -223,6 +227,7 @@ def _to_item(outcome: ProductOutcome) -> PreviewItemRead:
         can_apply=outcome.can_apply,
         needs_review=outcome.needs_review,
         review_reasons=list(outcome.review_reasons),
+        assumptions=list(outcome.assumptions),
         variants=[
             PreviewVariantRead(
                 variant_id=v.variant_id,
@@ -235,6 +240,7 @@ def _to_item(outcome: ProductOutcome) -> PreviewItemRead:
                 margin_percent=v.calculation.margin_percent,
                 needs_review=v.calculation.needs_review,
                 review_reasons=list(v.review_reasons),
+                assumptions=list(v.calculation.assumptions),
             )
             for v in outcome.variants
         ],

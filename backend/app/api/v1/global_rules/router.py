@@ -354,4 +354,5 @@ async def preview(
         rounding=rule.rounding if rule is not None else PriceRounding.NONE,
         needs_review=result.calculation.needs_review,
         review_reasons=list(result.calculation.review_reasons),
+        assumptions=list(result.calculation.assumptions),
     )

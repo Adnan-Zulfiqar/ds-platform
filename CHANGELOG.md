@@ -10,6 +10,48 @@ production release.
 
 ## [Unreleased]
 
+### Added - Pricing rules can treat unknown shipping as zero (2026-12-17, owner decision)
+
+AliExpress's product answer carries no freight cost, and a pricing rule
+refused to price without one, so no import was ever priced by a rule. The
+owner chose an explicit opt-in. Detail:
+`docs/dsers-parity/M3A_GLOBAL_PRICING_RULES.md` section 6a.
+
+- New rule option **Treat unknown shipping as zero**
+  (`assumeZeroShippingWhenUnknown`). **Off by default and off on every
+  existing rule**: behaviour is unchanged until a merchant turns it on. The
+  form warns that shipping then comes out of the margin.
+- With it on, unknown freight is priced as zero. A known figure is always
+  used; an unknown item cost or currency still refuses.
+- The price says so everywhere: `assumptions: ["shipping_assumed_zero"]` on
+  the live preview and the draft impact preview, `products.pricing_assumptions`
+  on the draft, and the readiness recommendation
+  `price_assumed_zero_shipping` in Review & publish for every channel.
+- Migration **0060** adds `pricing_rules.assume_zero_shipping_when_unknown`
+  and `products.pricing_assumptions`. Additive; `downgrade()` drops both.
+- **Known limitations.** Nothing estimates the missing freight: the profit
+  shown is profit before real shipping. A workspace with a shipping rule and
+  no supplier quotes is still held. "Select all safe" widens for the whole
+  workspace as soon as any active rule has the option on; the worker still
+  prices each draft under its own rule.
+- **Verified:** unit and integration tests with the real AliExpress mapper
+  and a migration-built database, and the Global Rules Playwright spec.
+  **Not verified:** any live AliExpress or WooCommerce call.
+
+### Fixed - A rule-set price now records its currency (2026-12-17)
+
+- A pricing rule wrote `sell_price` on a variant without
+  `sell_price_currency` (at import and in "apply rules to drafts"). WooCommerce
+  and eBay then refused the draft with `selling_currency_mismatch`, and a
+  Shopify store with a verified currency refused it as priced in an
+  unrecorded currency. The rule now stamps the currency it priced in, which
+  is the supplier cost's: a rule does no conversion.
+- Shopify's currency guard is unchanged and still refuses a price in another
+  currency; it now names that currency. A store whose currency was never
+  synced is still not checked.
+- Variants priced by a rule before this fix keep an empty currency until
+  they are repriced.
+
 ### Added - Category to WooCommerce batch import (2026-12-17, owner request)
 
 A new page, **Import from a category** (`/imports/category`): choose an

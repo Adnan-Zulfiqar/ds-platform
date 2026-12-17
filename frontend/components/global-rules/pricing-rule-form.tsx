@@ -116,6 +116,7 @@ export interface PricingRuleFormValues extends ScopeValue {
   compareAtPercent: string;
   shippingCostHandling: ShippingCostHandling;
   appliesToNewImports: boolean;
+  assumeZeroShippingWhenUnknown: boolean;
   currency: string;
   isActive: boolean;
   note: string;
@@ -145,6 +146,7 @@ export function emptyPricingRule(): PricingRuleFormValues {
     compareAtPercent: "",
     shippingCostHandling: "include_in_price",
     appliesToNewImports: true,
+    assumeZeroShippingWhenUnknown: false,
     currency: "",
     isActive: true,
     note: "",
@@ -175,6 +177,7 @@ export function pricingRuleToForm(rule: PricingRule): PricingRuleFormValues {
     compareAtPercent: rule.compareAtPercent ?? "",
     shippingCostHandling: rule.shippingCostHandling,
     appliesToNewImports: rule.appliesToNewImports,
+    assumeZeroShippingWhenUnknown: rule.assumeZeroShippingWhenUnknown,
     currency: rule.currency ?? "",
     isActive: rule.isActive,
     note: "",
@@ -211,6 +214,7 @@ export function pricingFormToPayload(values: PricingRuleFormValues) {
     compareAtPercent: optional(values.compareAtPercent),
     shippingCostHandling: values.shippingCostHandling,
     appliesToNewImports: values.appliesToNewImports,
+    assumeZeroShippingWhenUnknown: values.assumeZeroShippingWhenUnknown,
     tiers: [],
     currency: optional(values.currency)?.toUpperCase() ?? null,
     isActive: values.isActive,
@@ -559,6 +563,25 @@ export function PricingRuleForm({
             )?.hint
           }
         </p>
+        {/* Sits with the shipping choice, not with the switches below:
+            it changes what the price is made of. */}
+        <div data-testid="assume-zero-shipping">
+          <Toggle
+            checked={values.assumeZeroShippingWhenUnknown}
+            onChange={(checked) => setField("assumeZeroShippingWhenUnknown", checked)}
+            label="Treat unknown shipping as zero"
+            description="Off: a product whose supplier gives no shipping cost is held for review and not priced. On: it is priced from the item cost alone, as if shipping were free."
+          />
+          {values.assumeZeroShippingWhenUnknown && (
+            <Callout tone="warning" title="Shipping will come out of your margin">
+              AliExpress does not report a shipping cost with a product, so
+              with this on most imports are priced without one. Whatever
+              the supplier then charges to ship an order is paid from your
+              profit on it. Set a markup that leaves room, and check the
+              real shipping cost before you rely on a price.
+            </Callout>
+          )}
+        </div>
       </div>
 
       <div className="space-y-4 rounded-lg border p-4">

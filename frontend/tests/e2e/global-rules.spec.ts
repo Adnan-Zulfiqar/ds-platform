@@ -114,7 +114,12 @@ async function section(page: Page, name: string) {
 /** Create a pricing rule through the form and wait for the list to show it. */
 async function createPricingRule(
   page: Page,
-  options: { name: string; strategy?: string; percent?: string },
+  options: {
+    name: string;
+    strategy?: string;
+    percent?: string;
+    assumeZeroShipping?: boolean;
+  },
 ) {
   await page.getByTestId("new-pricing-rule").click();
   const dialog = page.getByRole("dialog");
@@ -128,6 +133,9 @@ async function createPricingRule(
         ? "Gross margin percentage"
         : "Markup percentage";
     await dialog.getByLabel(field).fill(options.percent);
+  }
+  if (options.assumeZeroShipping) {
+    await dialog.getByRole("switch", { name: "Treat unknown shipping as zero" }).click();
   }
   await dialog.getByRole("button", { name: "Create rule" }).click();
   await expect(dialog).toBeHidden();
@@ -604,6 +612,49 @@ test.describe("Live preview", () => {
     await expect(reasons).toBeVisible();
     await expect(reasons).toContainText(/did not report a freight cost/);
     await expect(page.getByTestId("preview-price")).toContainText("—");
+  });
+
+  test("pricing without shipping is off until asked for, and says what it costs", async ({
+    page,
+  }) => {
+    await openRules(page);
+    await page.getByTestId("new-pricing-rule").click();
+    const option = page.getByRole("dialog").getByTestId("assume-zero-shipping");
+    const toggle = option.getByRole("switch", { name: "Treat unknown shipping as zero" });
+
+    await expect(toggle).not.toBeChecked();
+    await expect(option).not.toContainText("come out of your margin");
+
+    await toggle.click();
+    await expect(toggle).toBeChecked();
+    await expect(option).toContainText("Shipping will come out of your margin");
+  });
+
+  test("a rule that assumes zero shipping prices without it and says so", async ({
+    page,
+  }) => {
+    await openRules(page);
+    await createPricingRule(page, {
+      name: "No freight",
+      percent: "50",
+      assumeZeroShipping: true,
+    });
+    await section(page, "Live Preview");
+
+    await page.getByLabel("Item cost").fill("10");
+    await page.getByLabel("Supplier shipping").fill("");
+
+    // 10 * 1.5, shipping counted as zero by the backend.
+    await expect(page.getByTestId("preview-price")).toContainText("15");
+    await expect(page.getByTestId("preview-assumptions")).toContainText(
+      /assumed zero shipping/,
+    );
+    await expect(page.getByTestId("preview-review-reasons")).toHaveCount(0);
+
+    // A real figure is used as soon as there is one.
+    await page.getByLabel("Supplier shipping").fill("4");
+    await expect(page.getByTestId("preview-price")).toContainText("21");
+    await expect(page.getByTestId("preview-assumptions")).toHaveCount(0);
   });
 
   test("the preview writes nothing", async ({ page }) => {
