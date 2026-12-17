@@ -332,6 +332,22 @@ trigger rather than a date.
 | PgBouncer | When replicas × pool size approaches `max_connections` |
 | Domain event bus | When a second subscriber to a state change appears |
 
+## AliExpress to WooCommerce working path (owner request 2026-12-17)
+
+The owner narrowed the immediate goal to one path: AliExpress product to
+WooCommerce store. Other channels are out of scope until it works.
+
+| Step | Scope | State |
+|---|---|---|
+| 1 | A refused AliExpress refresh token stops being retried; sync jobs skip the workspace until it reconnects | Built (`fix/woocommerce-working-path`) |
+| 2 | WooCommerce price and stock switches enforced, with the switches on the WooCommerce card | Built (same branch) |
+| 3 | Publish to WooCommerce as a WooCommerce draft | Built (same branch) |
+| 4 | Import for a WooCommerce store uses the store's verified currency; a dead token no longer flags products unavailable | Built (same branch) |
+
+Not verified live: AliExpress token refresh and a real WooCommerce store.
+Open: WooCommerce variable products (one variant only today), and
+`order_sync_enabled` plus the Shopify/eBay side of the sync switches.
+
 ## Track F — supplier auto-ordering and tracking sync (D-017)
 
 | Stage | Scope | State |
