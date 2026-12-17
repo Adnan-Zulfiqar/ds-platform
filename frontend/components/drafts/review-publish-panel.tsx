@@ -71,6 +71,10 @@ type ReviewPublishPanelProps = {
   /** A conflict is unresolved; saving (and therefore publishing) is paused. */
   hasEditingConflict: boolean;
   onPublish: () => void;
+  /** WooCommerce only. When set, the panel offers "save as a WooCommerce
+   * draft": the product is created on the store but not put on the
+   * storefront. Absent for every other channel. */
+  wooDraft?: { checked: boolean; onChange: (checked: boolean) => void };
   /** Set when the selected store shows an approved AI version's title and
    * description (review finding E-1). Ordinary publishing keeps that text;
    * `onReplaceAiContent` is the explicit, confirmed way to send the draft
@@ -178,6 +182,7 @@ export function ReviewPublishPanel({
   shopify,
   hasEditingConflict,
   onPublish,
+  wooDraft,
   liveAiContent,
   onReplaceAiContent,
   onOpenSection,
@@ -499,6 +504,24 @@ export function ReviewPublishPanel({
       ) : null}
 
       <div className="space-y-2">
+        {wooDraft ? (
+          <label className="flex items-start gap-2 text-sm" data-testid="woocommerce-as-draft">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4"
+              checked={wooDraft.checked}
+              disabled={publishPending}
+              onChange={(e) => wooDraft.onChange(e.target.checked)}
+            />
+            <span>
+              Save as a WooCommerce draft
+              <span className="block text-muted-foreground">
+                The product is created in WordPress but not shown on your storefront until you
+                publish it there.
+              </span>
+            </span>
+          </label>
+        ) : null}
         <Button
           disabled={!canPublish || publishPending}
           onClick={onPublish}
@@ -519,7 +542,9 @@ export function ReviewPublishPanel({
               ? "Update Shopify (keep AI text)"
               : onShopify
                 ? `Update ${channelName}`
-                : "Publish to Store"}
+                : wooDraft?.checked
+                  ? "Save as WooCommerce draft"
+                  : "Publish to Store"}
         </Button>
         {!canPublish ? (
           <p

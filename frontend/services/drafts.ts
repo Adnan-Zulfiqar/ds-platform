@@ -74,6 +74,9 @@ export interface PublishDraftPayload {
   /** The version the merchant saw; the server refuses a stale one (UX-L2B). */
   expectedUpdatedAt: string;
   replaceAiContent?: boolean;
+  /** WooCommerce only: create the product with WooCommerce's own `draft`
+   * status instead of putting it on the storefront. */
+  asDraft?: boolean;
 }
 
 /**
