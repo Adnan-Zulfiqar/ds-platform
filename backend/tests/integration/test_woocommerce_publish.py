@@ -40,6 +40,12 @@ class FakeWoo:
         self.writes: list[dict[str, Any]] = []
         self.next_id = 100
         self.reject_writes: str | None = None
+        #: Parent id -> variation id -> variation, as the v3
+        #: ``/products/{id}/variations`` endpoints keep them.
+        self.variations: dict[int, dict[int, dict[str, Any]]] = {}
+        self.next_variation_id = 9000
+        #: A variation SKU the store refuses inside an otherwise good batch.
+        self.refuse_variation_sku: str | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/wp-json/wc/v3")
@@ -65,6 +71,8 @@ class FakeWoo:
             self.products[self.next_id] = product
             self.next_id += 1
             return httpx.Response(201, json=product)
+        if "/variations" in path:
+            return self._variations(request, path)
         if path.startswith("/products/"):
             pid = int(path.rsplit("/", 1)[1])
             if pid not in self.products:
@@ -75,6 +83,66 @@ class FakeWoo:
             if request.method == "PUT":
                 self.products[pid].update(json.loads(request.content))
             return httpx.Response(200, json=self.products[pid])
+        return httpx.Response(404, text="<html>no route</html>")
+
+    def _variations(self, request: httpx.Request, path: str) -> httpx.Response:
+        """The variations endpoints, as REST API v3 documents them: a paged
+        list, and a batch that answers 200 with a per-object ``error``
+        for each one it refused."""
+        pid = int(path.split("/")[2])
+        if pid not in self.products:
+            return httpx.Response(
+                404, json={"code": "woocommerce_rest_product_invalid_id", "message": "Invalid ID."}
+            )
+        kept = self.variations.setdefault(pid, {})
+        if path.endswith("/variations") and request.method == "GET":
+            per_page = int(request.url.params.get("per_page", "10"))
+            page = int(request.url.params.get("page", "1"))
+            rows = list(kept.values())[(page - 1) * per_page : page * per_page]
+            return httpx.Response(200, json=rows)
+        if path.endswith("/variations/batch") and request.method == "POST":
+            body = json.loads(request.content)
+            if sum(len(body.get(k) or []) for k in ("create", "update", "delete")) > 100:
+                return httpx.Response(
+                    413,
+                    json={
+                        "code": "woocommerce_rest_request_entity_too_large",
+                        "message": "Too many.",
+                    },
+                )
+            answer: dict[str, list[dict[str, Any]]] = {"create": [], "update": []}
+            for item in body.get("create") or []:
+                taken = any(v.get("sku") == item.get("sku") for v in kept.values())
+                if taken or item.get("sku") == self.refuse_variation_sku:
+                    answer["create"].append(
+                        {
+                            "id": 0,
+                            "error": {
+                                "code": "product_invalid_sku",
+                                "message": "Invalid or duplicated SKU.",
+                            },
+                        }
+                    )
+                    continue
+                variation = {**item, "id": self.next_variation_id}
+                kept[self.next_variation_id] = variation
+                self.next_variation_id += 1
+                answer["create"].append(variation)
+            for item in body.get("update") or []:
+                if item.get("id") not in kept:
+                    answer["update"].append(
+                        {
+                            "id": item.get("id"),
+                            "error": {
+                                "code": "woocommerce_rest_product_variation_invalid_id",
+                                "message": "Invalid ID.",
+                            },
+                        }
+                    )
+                    continue
+                kept[item["id"]].update(item)
+                answer["update"].append(kept[item["id"]])
+            return httpx.Response(200, json=answer)
         return httpx.Response(404, text="<html>no route</html>")
 
 

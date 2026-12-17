@@ -577,20 +577,24 @@ async def test_a_batch_uploads_what_it_can_and_says_why_for_the_rest(
 
     uploaded = items[ONE_VARIANT]
     assert uploaded["state"] == "uploaded", uploaded
-    [remote] = shop.products.values()
-    assert remote["status"] == "draft"
+    remote = shop.products[int(uploaded["storeProductId"])]
+    assert remote["status"] == "draft" and remote["type"] == "simple"
     assert uploaded["storeProductId"] == str(remote["id"])
     assert uploaded["adminUrl"] == (
         f"https://shop.example.com/wp-admin/post.php?post={remote['id']}&action=edit"
     )
     assert Decimal(remote["regular_price"]) == DRAFT_PRICE
 
-    blocked = items[MANY_VARIANTS]
-    assert blocked["state"] == "needs_attention"
-    assert blocked["errorCode"] == "woocommerce_multiple_variants"
-    # It was imported all the same, and can be opened as a draft.
-    assert blocked["productId"] is not None
-    assert await db_session.get(Product, uuid.UUID(blocked["productId"])) is not None
+    # Twelve SKUs: a variable product, one variation each, still a draft.
+    several = items[MANY_VARIANTS]
+    assert several["state"] == "uploaded", several
+    parent = shop.products[int(several["storeProductId"])]
+    assert parent["type"] == "variable" and parent["status"] == "draft"
+    variations = list(shop.variations[parent["id"]].values())
+    assert len(variations) == 12
+    assert {Decimal(v["regular_price"]) for v in variations} == {DRAFT_PRICE}
+    assert len({tuple((a["name"], a["option"]) for a in v["attributes"]) for v in variations}) == 12
+    assert await db_session.get(Product, uuid.UUID(several["productId"])) is not None
 
     failed = items[GONE]
     assert failed["state"] == "failed"
@@ -624,7 +628,8 @@ async def test_running_the_task_twice_creates_nothing_twice(
 
     assert again["processed"] == 0
     assert supplier.calls == [] and shop.calls == []
-    assert len(shop.products) == 1
+    assert len(shop.products) == 2
+    assert sorted(len(v) for v in shop.variations.values()) == [12]
     assert await progress(client, headers, batch["batchId"]) == before
 
 

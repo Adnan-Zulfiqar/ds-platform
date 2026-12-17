@@ -240,15 +240,15 @@ class TestTenantScoping:
 class TestFailureText:
     def test_a_publish_block_reports_the_first_blocker(self) -> None:
         exc = ValidationError(
-            "WooCommerce publishing supports one variant for now.",
+            "Set a selling price on the Pricing tab for this store.",
             details={
                 "reason": "publish_blocked",
-                "blocker_codes": "woocommerce_multiple_variants,selling_price_missing",
+                "blocker_codes": "price_missing,quantity_missing",
             },
         )
         assert _failure(exc) == (
-            "woocommerce_multiple_variants",
-            "WooCommerce publishing supports one variant for now.",
+            "price_missing",
+            "Set a selling price on the Pricing tab for this store.",
         )
 
     def test_an_unexpected_error_never_shows_its_own_text(self) -> None:
