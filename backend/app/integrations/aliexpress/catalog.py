@@ -625,6 +625,166 @@ def parse_feed_products(payload: dict[str, Any]) -> list[FeedProduct]:
     return [FeedProduct.model_validate(i) for i in items if isinstance(i, dict)]
 
 
+# -- Category search (aliexpress.ds.text.search) ----------------------------
+#
+# UNVERIFIED AGAINST A LIVE PAYLOAD. Everything above this line was derived
+# from a captured response; this section is the one exception in the module.
+# Phase 3.7 only established that the method answers ``rsp_code 00`` when
+# ``sortBy`` is sent; the body was never kept, and the owner's token was dead
+# when this was written. The field names come from AliExpress's published
+# description of the method, and ``tests/fixtures/aliexpress/
+# text_search_documented.json`` is hand-written from that description, not
+# captured. The parser therefore reads every field through several spellings
+# and returns what it can; replace the fixture with a capture and tighten
+# this the first time a real answer is seen.
+
+#: Result codes that mean "answered". The gateway's own methods disagree on
+#: the spelling (``00`` here in Phase 3.7, ``200`` on the feed and category
+#: methods), so all are accepted.
+_SEARCH_OK_CODES = frozenset({"00", "0", "200"})
+
+_DIGITS = re.compile(r"\d+")
+
+
+def _first(item: dict[str, Any], *names: str) -> Any:
+    """The first of ``names`` the item carries with a usable value."""
+    for name in names:
+        value = item.get(name)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _absolute_url(value: Any) -> str | None:
+    """AliExpress documents search images as protocol-relative
+    (``//ae01.alicdn.com/...``), which a browser on our origin would resolve
+    against our scheme and which the CSP allow-list would not match."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    url = value.strip()
+    if url.startswith("//"):
+        return f"https:{url}"
+    return url if url.startswith("https://") else None
+
+
+def _loose_count(value: Any) -> int | None:
+    """A count that may be ``1234``, ``"1234"`` or display text (``"1,000+"``)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, str):
+        return None
+    digits = "".join(_DIGITS.findall(value))
+    return int(digits) if digits else None
+
+
+class SearchProduct(BaseModel):
+    """One product in a category search answer, already normalised.
+
+    Not a ``WireModel``: with no captured payload there is no wire shape to
+    pin, so this holds only what :func:`parse_text_search` could recover.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    external_id: str
+    title: str | None = None
+    image_url: str | None = None
+    price: Decimal | None = None
+    currency: str | None = None
+    orders: int | None = None
+    rating: Decimal | None = None
+
+
+class SearchPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    products: list[SearchProduct]
+    #: ``None`` when the answer carried no total. The caller then has to
+    #: infer "is there a next page" from a full page.
+    total_count: int | None = None
+
+
+def _search_body(payload: dict[str, Any]) -> dict[str, Any]:
+    body = payload.get("aliexpress_ds_text_search_response")
+    return body if isinstance(body, dict) else payload
+
+
+def text_search_status(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The search answer's own result code and message, if it carries them."""
+    body = _search_body(payload)
+    code = _first(body, "code", "rsp_code", "resp_code")
+    message = _first(body, "msg", "rsp_msg", "resp_msg")
+    return (
+        str(code).strip() if code is not None else None,
+        str(message) if message is not None else None,
+    )
+
+
+def text_search_refused(payload: dict[str, Any]) -> bool:
+    """Whether the answer is a refusal rather than a (possibly empty) page."""
+    code, _message = text_search_status(payload)
+    return code is not None and code not in _SEARCH_OK_CODES
+
+
+def _search_items(body: dict[str, Any]) -> list[Any]:
+    data = _first(body, "data", "result")
+    if not isinstance(data, dict):
+        return []
+    products = data.get("products")
+    # Documented as double-wrapped, like every other list on this gateway.
+    if isinstance(products, dict):
+        products = _first(products, "selection_search_product", "product")
+    return products if isinstance(products, list) else []
+
+
+def parse_text_search(payload: dict[str, Any]) -> SearchPage:
+    """Read a ``ds.text.search`` answer into products.
+
+    Never raises on shape: an entry without a recoverable product id is
+    dropped (nothing can be imported without one), and any other missing
+    field is left ``None``.
+    """
+    body = _search_body(payload)
+    products: list[SearchProduct] = []
+    seen: set[str] = set()
+    for item in _search_items(body):
+        if not isinstance(item, dict):
+            continue
+        raw_id = _first(item, "itemId", "item_id", "productId", "product_id")
+        external_id = normalise_product_id(str(raw_id)) if raw_id is not None else None
+        if external_id is None:
+            external_id = normalise_product_id(str(_first(item, "itemUrl", "item_url") or ""))
+        if external_id is None or external_id in seen:
+            continue
+        seen.add(external_id)
+        title = _first(item, "title", "subject", "product_title")
+        currency = _first(
+            item,
+            "targetOriginalPriceCurrency",
+            "targetSalePriceCurrency",
+            "salePriceCurrency",
+            "originalPriceCurrency",
+        )
+        products.append(
+            SearchProduct(
+                external_id=external_id,
+                title=str(title) if title is not None else None,
+                image_url=_absolute_url(_first(item, "itemMainPic", "item_main_pic")),
+                price=to_decimal(
+                    _first(item, "targetSalePrice", "salePrice", "targetOriginalPrice")
+                ),
+                currency=str(currency) if isinstance(currency, str) else None,
+                orders=_loose_count(_first(item, "orders", "lastest_volume")),
+                rating=to_decimal(_first(item, "score", "evaluateScore")),
+            )
+        )
+    data = _first(body, "data", "result")
+    total = _loose_count(data.get("totalCount")) if isinstance(data, dict) else None
+    return SearchPage(products=products, total_count=total)
+
+
 class Category(WireModel):
     """A catalogue category.
 
@@ -674,6 +834,8 @@ __all__ = [
     "MultimediaInfo",
     "PackageInfo",
     "ProductDetail",
+    "SearchPage",
+    "SearchProduct",
     "Sku",
     "SkuProperty",
     "StoreInfo",
@@ -682,8 +844,11 @@ __all__ = [
     "parse_feed_names",
     "parse_feed_products",
     "parse_product_detail",
+    "parse_text_search",
     "product_detail_envelope_status",
     "require_usable_product_detail",
+    "text_search_refused",
+    "text_search_status",
     "to_decimal",
     "to_int",
 ]

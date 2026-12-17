@@ -151,6 +151,7 @@ celery_app.conf.update(
         "app.tasks.billing",
         "app.tasks.supplier_orders",
         "app.tasks.products",
+        "app.tasks.category_import",
         "app.tasks.orders",
         "app.tasks.inventory",
         "app.tasks.pricing",

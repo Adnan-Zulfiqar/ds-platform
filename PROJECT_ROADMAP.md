@@ -343,8 +343,16 @@ WooCommerce store. Other channels are out of scope until it works.
 | 2 | WooCommerce price and stock switches enforced, with the switches on the WooCommerce card | Built (same branch) |
 | 3 | Publish to WooCommerce as a WooCommerce draft | Built (same branch) |
 | 4 | Import for a WooCommerce store uses the store's verified currency; a dead token no longer flags products unavailable | Built (same branch) |
+| 5 | Category to WooCommerce batch import: 25 per page, up to 25 per upload, as WooCommerce drafts ([docs/CATEGORY_BATCH_IMPORT.md](docs/CATEGORY_BATCH_IMPORT.md)) | Built, **category listing unverified live** (`feat/category-batch-import`, migration 0059) |
 
 Not verified live: AliExpress token refresh and a real WooCommerce store.
+
+**The batch does not yet upload real products end to end.** It imports them
+as drafts; the WooCommerce upload is held back for a product with no selling
+price (a pricing rule cannot price an import without a freight quote, and
+AliExpress's product answer has none) or with more than one variant. Owner
+decisions needed: where a selling price comes from at import, and whether to
+build WooCommerce variable products.
 Open: WooCommerce variable products (one variant only today), and
 `order_sync_enabled` plus the Shopify/eBay side of the sync switches.
 

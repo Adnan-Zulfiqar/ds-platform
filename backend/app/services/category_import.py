@@ -1,0 +1,432 @@
+"""Category batch import: browse an AliExpress category, upload a page of it
+to a WooCommerce store as WooCommerce drafts (owner request 2026-12-17).
+
+Deliberately thin. It adds no import logic and no publish logic of its own:
+a chosen product goes through ``ProductImportService.import_product`` (so the
+workspace's pricing rules and stock setting apply exactly as for a single
+import) and then ``WooCommercePublishService.publish(as_draft=True)``. What
+this module owns is the listing, the "already here" marking, and the
+per-product progress rows.
+
+**The category listing is unverified against a live AliExpress answer.** See
+the note above ``parse_text_search`` in ``app.integrations.aliexpress.catalog``
+and ``docs/CATEGORY_BATCH_IMPORT.md``.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import AppError, NotFoundError, ValidationError
+from app.integrations.aliexpress.catalog import (
+    Category,
+    parse_categories,
+    parse_feed_names,
+    parse_text_search,
+    text_search_refused,
+    text_search_status,
+)
+from app.integrations.aliexpress.exceptions import (
+    AliExpressAuthError,
+    AliExpressCatalogNotConfiguredError,
+    AliExpressCategorySearchUnavailableError,
+    AliExpressError,
+    AliExpressNotConnectedError,
+)
+from app.integrations.aliexpress.service import AliExpressService
+from app.integrations.woocommerce.publish import WooCommercePublishService
+from app.models.category_import import CategoryImportItem, CategoryImportItemState
+from app.models.product import ProductSource
+from app.models.store import Store, StorePlatform, StoreStatus
+from app.repositories.category_import import CategoryImportItemRepository
+from app.repositories.product import ProductRepository
+from app.repositories.store import StoreRepository
+from app.schemas.category_import import CATEGORY_IMPORT_PAGE_SIZE, CategoryImportChoice
+from app.services.base import BaseService
+from app.services.import_destination import ImportDestinationService
+from app.services.product_import import ProductImportService
+
+_CATEGORY_METHOD = "aliexpress.ds.category.get"
+_FEED_NAMES_METHOD = "aliexpress.ds.feedname.get"
+_SEARCH_METHOD = "aliexpress.ds.text.search"
+
+#: Phase 3.7, live: the search answers ``NGSELECTION_SEARCH_ERROR`` without a
+#: ``sortBy``. Most-ordered first is also what a merchant picking products
+#: from a category wants to see.
+_SEARCH_SORT = "orders,desc"
+
+#: Failures that are about the workspace's access to AliExpress, not about
+#: the category search. They keep their own code and message (reconnect,
+#: connect, ask the operator) instead of being reported as "search
+#: unavailable", which would send the merchant to a feed that fails the same
+#: way.
+_ACCESS_ERRORS = (
+    AliExpressAuthError,
+    AliExpressNotConnectedError,
+    AliExpressCatalogNotConfiguredError,
+)
+
+_UNEXPECTED_MESSAGE = "Something went wrong with this product. Nothing was sent to the store."
+
+
+@dataclass(frozen=True, slots=True)
+class ListedProduct:
+    external_id: str
+    title: str | None
+    image_url: str | None
+    price: Decimal | None
+    currency: str | None
+    orders: int | None
+    rating: Decimal | None
+    already_uploaded: bool
+    product_id: uuid.UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class ListedPage:
+    items: list[ListedProduct]
+    page: int
+    page_size: int
+    has_next: bool
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class BatchItemWork:
+    """What the task needs to carry between one row's transactions."""
+
+    item_id: uuid.UUID
+    external_id: str
+    store_id: uuid.UUID
+    requested_by_user_id: uuid.UUID | None
+
+
+def _failure(exc: Exception) -> tuple[str, str]:
+    """A stable code and a message safe to show the merchant.
+
+    An ``AppError`` carries a message written for the merchant. Anything else
+    is a bug or an outage whose text was never meant for a screen.
+    """
+    if isinstance(exc, AppError):
+        blockers = str(exc.details.get("blocker_codes") or "") if exc.details else ""
+        code = blockers.split(",")[0] if blockers else exc.code
+        return code[:64], exc.message[:500]
+    return "unexpected_error", _UNEXPECTED_MESSAGE
+
+
+class CategoryImportService(BaseService):
+    def __init__(self, session: AsyncSession) -> None:
+        super().__init__(session)
+        self.items = CategoryImportItemRepository(session)
+        self.products = ProductRepository(session)
+        self.stores = StoreRepository(session)
+        self.integration = AliExpressService(session)
+        self.destinations = ImportDestinationService(session)
+
+    # -- Browsing -----------------------------------------------------------
+
+    async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        client = await self.integration.client_for_catalog()
+        return await client.call(method, params)
+
+    async def categories(self) -> list[Category]:
+        """Every AliExpress category that has an id and a name."""
+        payload = await self._call(_CATEGORY_METHOD, {})
+        return [
+            category
+            for category in parse_categories(payload)
+            if category.category_id is not None and category.category_name
+        ]
+
+    async def feed_names(self) -> list[str]:
+        return parse_feed_names(await self._call(_FEED_NAMES_METHOD, {}))
+
+    async def woocommerce_store(self, store_id: uuid.UUID) -> Store:
+        store = await self.stores.get_by_id(store_id)
+        if store is None or store.platform is not StorePlatform.WOOCOMMERCE:
+            # One answer for "not yours" and "not WooCommerce": neither
+            # confirms that the id exists.
+            raise NotFoundError("WooCommerce store not found.")
+        return store
+
+    async def browse(
+        self,
+        *,
+        store_id: uuid.UUID,
+        page: int,
+        category_id: int | None = None,
+        feed_name: str | None = None,
+    ) -> ListedPage:
+        """One page of a category (or of a feed), marked against the workspace.
+
+        Country and currency come from the destination store, the same way
+        the import that follows will resolve them, so the prices listed are
+        the prices the import will see.
+        """
+        if (category_id is None) == (feed_name is None):
+            raise ValidationError("Choose a category or a feed.")
+        await self.woocommerce_store(store_id)
+        country = await self.destinations.resolve(ship_to_country=None, store_id=store_id)
+        currency, _source = await self.destinations.resolve_currency(
+            currency=None, ship_to_country=country, store_id=store_id
+        )
+
+        if feed_name is not None:
+            rows = await ProductImportService(self.session).browse_feed(
+                feed_name=feed_name,
+                page=page,
+                page_size=CATEGORY_IMPORT_PAGE_SIZE,
+                country=country,
+                currency=currency,
+            )
+            found = [
+                (
+                    str(row["external_id"]),
+                    row.get("title"),
+                    row.get("image_url"),
+                    row.get("price"),
+                    row.get("currency"),
+                    row.get("orders"),
+                    None,
+                )
+                for row in rows
+            ]
+            # The feed call here does not return a total.
+            has_next = len(found) >= CATEGORY_IMPORT_PAGE_SIZE
+            source = "feed"
+        else:
+            assert category_id is not None  # narrowed by the check above
+            found, has_next = await self._search_category(
+                category_id=category_id, page=page, country=country, currency=currency
+            )
+            source = "category"
+
+        existing = await self.products.existing_external_ids(
+            source=ProductSource.ALIEXPRESS,
+            external_ids=[row[0] for row in found],
+        )
+        return ListedPage(
+            items=[
+                ListedProduct(
+                    external_id=external_id,
+                    title=title,
+                    image_url=image_url,
+                    price=price,
+                    currency=row_currency,
+                    orders=orders,
+                    rating=rating,
+                    already_uploaded=external_id in existing,
+                    product_id=existing.get(external_id),
+                )
+                for external_id, title, image_url, price, row_currency, orders, rating in found
+            ],
+            page=page,
+            page_size=CATEGORY_IMPORT_PAGE_SIZE,
+            has_next=has_next,
+            source=source,
+        )
+
+    async def _search_category(
+        self, *, category_id: int, page: int, country: str, currency: str
+    ) -> tuple[list[tuple[str, Any, Any, Any, Any, Any, Any]], bool]:
+        try:
+            payload = await self._call(
+                _SEARCH_METHOD,
+                {
+                    "categoryId": str(category_id),
+                    "sortBy": _SEARCH_SORT,
+                    "pageIndex": str(page),
+                    "pageSize": str(CATEGORY_IMPORT_PAGE_SIZE),
+                    "countryCode": country,
+                    "currency": currency,
+                    "local": "en_US",
+                },
+            )
+        except _ACCESS_ERRORS:
+            raise
+        except AliExpressError as exc:
+            if exc.retryable:
+                raise
+            self.logger.warning(
+                "aliexpress_category_search_unavailable",
+                category_id=category_id,
+                upstream_code=exc.upstream_code,
+                error=exc.code,
+            )
+            raise AliExpressCategorySearchUnavailableError(upstream_code=exc.upstream_code) from exc
+
+        if text_search_refused(payload):
+            code, _message = text_search_status(payload)
+            self.logger.warning(
+                "aliexpress_category_search_unavailable",
+                category_id=category_id,
+                upstream_code=code,
+                error="refused_in_body",
+            )
+            raise AliExpressCategorySearchUnavailableError(upstream_code=code)
+
+        result = parse_text_search(payload)
+        if result.total_count is not None:
+            has_next = result.total_count > page * CATEGORY_IMPORT_PAGE_SIZE
+        else:
+            has_next = len(result.products) >= CATEGORY_IMPORT_PAGE_SIZE
+        return (
+            [
+                (p.external_id, p.title, p.image_url, p.price, p.currency, p.orders, p.rating)
+                for p in result.products
+            ],
+            has_next,
+        )
+
+    # -- Starting and reading a batch ---------------------------------------
+
+    async def start(
+        self,
+        *,
+        store_id: uuid.UUID,
+        choices: list[CategoryImportChoice],
+        requested_by_user_id: uuid.UUID | None,
+    ) -> tuple[uuid.UUID, list[CategoryImportItem]]:
+        """Record the chosen products. The caller queues the task after commit.
+
+        A product the workspace already has is recorded as ``skipped`` and
+        never worked on. The page does not offer those, but the page is not
+        the control: this is.
+        """
+        store = await self.woocommerce_store(store_id)
+        if store.status is not StoreStatus.CONNECTED:
+            raise ValidationError(
+                "This WooCommerce store is not connected. Reconnect it in "
+                "Settings > Integrations, then try again."
+            )
+        existing = await self.products.existing_external_ids(
+            source=ProductSource.ALIEXPRESS,
+            external_ids=[choice.external_id for choice in choices],
+        )
+        batch_id = uuid.uuid4()
+        rows: list[CategoryImportItem] = []
+        for position, choice in enumerate(choices):
+            present = existing.get(choice.external_id)
+            rows.append(
+                await self.items.create(
+                    batch_id=batch_id,
+                    store_id=store.id,
+                    requested_by_user_id=requested_by_user_id,
+                    external_id=choice.external_id,
+                    position=position,
+                    title=choice.title,
+                    image_url=choice.image_url,
+                    state=(
+                        CategoryImportItemState.SKIPPED.value
+                        if present is not None
+                        else CategoryImportItemState.QUEUED.value
+                    ),
+                    product_id=present,
+                )
+            )
+        self.logger.info(
+            "category_import_started",
+            batch_id=str(batch_id),
+            store_id=str(store.id),
+            chosen=len(rows),
+            skipped=len(existing),
+        )
+        return batch_id, rows
+
+    async def batch(self, batch_id: uuid.UUID) -> list[CategoryImportItem]:
+        rows = await self.items.list_for_batch(batch_id)
+        if not rows:
+            raise NotFoundError("Import batch not found.")
+        return rows
+
+    # -- The task's steps, one transaction each -----------------------------
+
+    async def open_item_ids(self, batch_id: uuid.UUID) -> list[uuid.UUID]:
+        return await self.items.open_ids(batch_id)
+
+    async def begin_item(self, item_id: uuid.UUID) -> BatchItemWork | None:
+        row = await self.items.get_by_id(item_id)
+        if row is None:
+            return None
+        await self.items.set_state(item_id, CategoryImportItemState.PROCESSING)
+        return BatchItemWork(
+            item_id=row.id,
+            external_id=row.external_id,
+            store_id=row.store_id,
+            requested_by_user_id=row.requested_by_user_id,
+        )
+
+    async def import_item(self, work: BatchItemWork) -> uuid.UUID:
+        """Import the product as a DropPilot draft and note it on the row.
+
+        Committed on its own, before the store is contacted, so a product the
+        store then refuses still exists as a draft the merchant can open.
+        """
+        product = await ProductImportService(self.session).import_product(
+            external_id=work.external_id,
+            requested_by_user_id=work.requested_by_user_id,
+            store_id=work.store_id,
+        )
+        await self.items.set_state(
+            work.item_id, CategoryImportItemState.PROCESSING, product_id=product.id
+        )
+        return product.id
+
+    async def upload_item(self, work: BatchItemWork, product_id: uuid.UUID) -> None:
+        """Create the WooCommerce draft. Idempotent in the publisher: a rerun
+        finds the listing (or the SKU in the store) and updates that product."""
+        result = await WooCommercePublishService(self.session).publish(
+            product_id=product_id,
+            store_id=work.store_id,
+            expected_updated_at=None,
+            as_draft=True,
+        )
+        await self.items.set_state(
+            work.item_id,
+            CategoryImportItemState.UPLOADED,
+            product_id=product_id,
+            store_product_id=result.external_id,
+            admin_url=result.admin_url,
+            error_code=None,
+            error_message=None,
+        )
+
+    async def record_failure(
+        self,
+        work: BatchItemWork,
+        exc: Exception,
+        *,
+        product_id: uuid.UUID | None,
+    ) -> None:
+        """``needs_attention`` when a draft exists, ``failed`` when not."""
+        code, message = _failure(exc)
+        state = (
+            CategoryImportItemState.NEEDS_ATTENTION
+            if product_id is not None
+            else CategoryImportItemState.FAILED
+        )
+        values: dict[str, Any] = {"error_code": code, "error_message": message}
+        if product_id is not None:
+            values["product_id"] = product_id
+        await self.items.set_state(work.item_id, state, only_if_open=True, **values)
+        self.logger.info(
+            "category_import_item_not_uploaded",
+            item_id=str(work.item_id),
+            external_id=work.external_id,
+            state=state.value,
+            error=code,
+            error_type=type(exc).__name__,
+        )
+
+
+__all__ = [
+    "BatchItemWork",
+    "CategoryImportService",
+    "ListedPage",
+    "ListedProduct",
+]

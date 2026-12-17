@@ -174,6 +174,22 @@ class AliExpressResponseError(AliExpressError):
     message = "AliExpress returned an unexpected response."
 
 
+class AliExpressCategorySearchUnavailableError(AliExpressError):
+    """AliExpress would not list a category's products.
+
+    Its own code so the category import page can offer a supplier feed
+    instead. ``aliexpress.ds.text.search`` has refused this account before
+    (``NGSELECTION_SEARCH_ERROR``), and no successful answer has ever been
+    captured, so a refusal here is an expected outcome, not an incident.
+    """
+
+    code = "aliexpress_category_search_unavailable"
+    message = (
+        "AliExpress did not list the products of this category. Try another "
+        "category, or choose a supplier feed instead."
+    )
+
+
 class AliExpressProductUnavailableError(AliExpressError):
     """The listing is missing, removed, or not visible to this account.
 
@@ -223,6 +239,7 @@ __all__ = [
     "SERVICE_NAME",
     "AliExpressAuthError",
     "AliExpressCatalogNotConfiguredError",
+    "AliExpressCategorySearchUnavailableError",
     "AliExpressError",
     "AliExpressNotConnectedError",
     "AliExpressOAuthStateError",

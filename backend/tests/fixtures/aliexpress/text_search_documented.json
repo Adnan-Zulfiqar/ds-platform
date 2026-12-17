@@ -1,0 +1,59 @@
+{
+  "_provenance": "HAND-WRITTEN from AliExpress's published description of aliexpress.ds.text.search. NOT a captured response: no live answer to this method has ever been kept. Replace with a capture when one exists.",
+  "aliexpress_ds_text_search_response": {
+    "code": "00",
+    "msg": "success",
+    "data": {
+      "pageIndex": 1,
+      "pageSize": 25,
+      "totalCount": 61,
+      "products": {
+        "selection_search_product": [
+          {
+            "itemId": "1005006000000001",
+            "title": "Stainless steel insulated bottle 500ml",
+            "itemMainPic": "//ae01.alicdn.com/kf/S0000000000000000000000000000001a.jpg",
+            "itemUrl": "//www.aliexpress.com/item/1005006000000001.html",
+            "salePrice": "9.80",
+            "salePriceCurrency": "USD",
+            "salePriceFormat": "US $9.80",
+            "targetSalePrice": "7.75",
+            "targetOriginalPrice": "11.20",
+            "targetOriginalPriceCurrency": "GBP",
+            "originalPrice": "14.10",
+            "originalPriceCurrency": "USD",
+            "discount": "30%",
+            "orders": "1,000+",
+            "score": "4.8",
+            "evaluateRate": "96.1%",
+            "cateId": "200000343",
+            "type": "normal"
+          },
+          {
+            "itemId": 1005006000000002,
+            "title": "Bamboo cutting board",
+            "itemMainPic": "https://ae-pic-a1.aliexpress-media.com/kf/S0000000000000000000000000000002b.jpg",
+            "itemUrl": "//www.aliexpress.com/item/1005006000000002.html",
+            "targetSalePrice": "4.10",
+            "targetOriginalPriceCurrency": "GBP",
+            "orders": 37
+          },
+          {
+            "title": "Identified only by its address",
+            "itemUrl": "//www.aliexpress.com/item/1005006000000003.html?spm=x",
+            "salePrice": "2.00",
+            "salePriceCurrency": "USD"
+          },
+          {
+            "title": "No id anywhere: cannot be imported, so it is dropped",
+            "salePrice": "1.00"
+          },
+          {
+            "itemId": "1005006000000001",
+            "title": "The first product again"
+          }
+        ]
+      }
+    }
+  }
+}

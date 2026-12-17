@@ -10,6 +10,51 @@ production release.
 
 ## [Unreleased]
 
+### Added - Category to WooCommerce batch import (2026-12-17, owner request)
+
+A new page, **Import from a category** (`/imports/category`): choose an
+AliExpress category, see its products 25 at a time, tick up to 25 and upload
+them to a connected WooCommerce store as WooCommerce drafts. Full detail,
+decisions and limitations: `docs/CATEGORY_BATCH_IMPORT.md`.
+
+- **Not verified against AliExpress.** The category listing uses
+  `aliexpress.ds.text.search`, which has never been seen answering with
+  products. The parser and its fixture are written from AliExpress's
+  published description of the method, not from a captured response. No
+  live call was made (the owner's token was dead) and no real WooCommerce
+  store was used.
+- **What a batch does today: it imports, and uploads little or nothing.**
+  Every chosen product becomes a DropPilot draft. The WooCommerce upload is
+  then held back for almost all of them, with the reason shown per product,
+  by two existing rules this change did not alter: a pricing rule cannot
+  price an import because AliExpress's product answer has no freight quote
+  (`shipping_cost_unknown`), and WooCommerce publishing takes one variant.
+  Both need an owner decision; the options are in the doc.
+- Products the workspace already has are shown as "Already uploaded" and
+  cannot be ticked; the server also skips them.
+- No AI step. Each product goes through the existing import (pricing rules,
+  stock setting, import history) and the existing WooCommerce publisher in
+  draft mode.
+- Runs as the Celery task `category_import.run`. Idempotent: a second
+  delivery works only on unfinished rows, and the publisher updates the
+  store product it already created (found by listing, or by SKU).
+- Later price and stock updates are stopped with the store's own sync
+  switches. The page says whether they are on and links to them. No
+  per-listing flag was added.
+- When AliExpress will not list a category the API answers
+  `aliexpress_category_search_unavailable` and the page offers a supplier
+  feed through the same endpoint.
+- **Schema: migration `0059`**, one new tenant-scoped table
+  `category_import_items`. No existing table changes; `downgrade()` drops
+  it. The Alembic head pin is `0059` in CI, the provisioning script, the
+  protected-files test and the backup drill.
+- **Known limitations:** a batch can stay "in progress" if the broker was
+  down at commit or the task exhausted its retries (starting again is safe);
+  no list of past batches; no cancel; categories are not cached server-side.
+- Verified: the unit and integration tests and the Playwright spec named in
+  the doc, against disposable Postgres with mocked AliExpress and
+  WooCommerce.
+
 ### Fixed - AliExpress to WooCommerce working path (2026-12-17, owner request)
 
 The owner asked that the AliExpress to WooCommerce path be in working

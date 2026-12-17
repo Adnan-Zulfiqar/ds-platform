@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
 import { ImportHistoryTable } from "@/components/products/import-history-table";
+import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/page-header";
 
 export const metadata: Metadata = { title: "Import History" };
@@ -14,6 +16,11 @@ export default function ImportHistoryPage() {
       <PageHeader
         title="Import History"
         description="Every Import as Draft attempt for this workspace, including failures."
+        actions={
+          <Button asChild variant="outline">
+            <Link href="/imports/category">Import from a category</Link>
+          </Button>
+        }
       />
       <ImportHistoryTable />
     </div>

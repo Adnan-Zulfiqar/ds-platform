@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database_identity import DatabaseIdentityError, current_database, require_database
 from app.models.base import Base
+from app.models.category_import import CategoryImportItem
 from app.models.ebay import EbayConnection
 from app.models.integration import AliExpressConnection
 from app.models.order import Order
@@ -239,7 +240,19 @@ class TestPlatformUserScope:
         email = f"refs-{uuid.uuid4().hex}@example.com"
         user, tenant = await register(client, email)
         await add_ebay_connection(db_session, tenant, user)
-        await add_store(db_session, tenant, user)
+        store = await add_store(db_session, tenant, user)
+        # A category batch import they started: the row must survive (it is
+        # the workspace's record of what was uploaded) without naming them.
+        chosen = CategoryImportItem(
+            tenant_id=tenant,
+            batch_id=uuid.uuid4(),
+            store_id=store,
+            requested_by_user_id=user,
+            external_id="1005006000000001",
+            position=0,
+        )
+        db_session.add(chosen)
+        await db_session.flush()
 
         service = PlatformUserErasureService(db_session)
         subject = await service.resolve_by_id(tenant_id=tenant, user_id=user)
@@ -254,6 +267,10 @@ class TestPlatformUserScope:
                 .all()
             )
             assert remaining == [], f"{reference.label} still references the erased user"
+
+        await db_session.refresh(chosen)
+        assert chosen.requested_by_user_id is None
+        assert chosen.deleted_at is None
 
     async def test_it_anonymises_the_user_and_destroys_their_credentials(
         self, client: AsyncClient, db_session: AsyncSession
