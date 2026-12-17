@@ -1,4 +1,4 @@
-"""Publish one draft to WooCommerce as a simple product (Track E7, W2).
+"""Publish one draft to WooCommerce, as a simple or a variable product.
 
 Same shape as eBay C3: readiness first (channel ``woocommerce``) under the
 product row lock, then create-or-update on the store, then record the
@@ -26,6 +26,33 @@ has since published in WordPress.
 The listing row records what WooCommerce answered, not what was asked:
 ``online_store_published`` is true only when the store reports ``publish``,
 and a draft gets no storefront link and no ``published_at``.
+
+**Several variants: a variable product (owner decision 2026-12-17).** A
+draft with one enabled variant is a ``simple`` product, exactly as before.
+With more than one it is a ``variable`` product: the parent carries the
+attributes, and each enabled variant is a variation with its own price,
+stock, SKU and (on create) image, written through
+``/products/{id}/variations/batch``.
+
+* **Never two variations for one variant.** The variation SKU is derived
+  from the variant id; before writing, the store's variations are listed
+  and matched by SKU, so a retry updates what the first attempt made.
+* **A variant that was disabled or removed is switched off, not deleted.**
+  Its variation is set to WooCommerce's ``private`` status (the "Enabled"
+  box in WordPress, unticked): it cannot be bought, its order history
+  stays, and enabling the variant again brings it back. Variations the
+  merchant added in WordPress are not ours and are left alone.
+* **Variable stays variable.** A product already variable on the store is
+  not turned back into a simple one when the draft drops to one variant:
+  that would strand its variations. A simple product does become variable
+  when its draft gains variants.
+* **A new live product is created as a draft first.** A variable product
+  with no variations shows as unavailable, so the parent goes live only
+  after its variations are written. If they fail, a draft is left behind
+  and the next publish adopts it.
+* ``external_variant_map`` on the listing holds variant id -> variation id.
+  A non-empty map is how the price/stock push knows the listing is a
+  variable product.
 """
 
 from __future__ import annotations
@@ -41,9 +68,21 @@ from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import NotFoundError
 from app.core.logging import get_logger
-from app.integrations.ebay.listing_content import image_urls, listing_text, offer_terms
+from app.integrations.ebay.listing_content import (
+    image_urls,
+    listing_text,
+    live_variants,
+    offer_terms,
+)
 from app.integrations.woocommerce.client import WooCommerceClient, WooCommerceRejectedError
 from app.integrations.woocommerce.connection import WooCommerceConnectionService
+from app.integrations.woocommerce.variations import (
+    BATCH_LIMIT,
+    VARIATION_SKU_PREFIX,
+    VariableTerms,
+    batch_errors,
+    variable_terms,
+)
 from app.models.product import Product
 from app.models.shopify import ListingContentSource, ListingSyncStatus, StoreListing
 from app.repositories.product import ProductRepository
@@ -62,6 +101,9 @@ MAX_IMAGES = 10
 
 #: WooCommerce's product statuses that a shopper can see.
 _LIVE_STATUS = "publish"
+#: A variation that exists but cannot be bought: "Enabled" unticked.
+_VARIATION_OFF = "private"
+_VARIABLE = "variable"
 
 
 def _admin_edit_url(store_url: str | None, external_id: str) -> str | None:
@@ -75,6 +117,11 @@ def _admin_edit_url(store_url: str | None, external_id: str) -> str | None:
         return None
     base = f"https://{parts.netloc}{parts.path.rstrip('/')}"
     return f"{base}/wp-admin/post.php?post={external_id}&action=edit"
+
+
+def _type_of(remote: dict[str, Any]) -> str | None:
+    kind = remote.get("type")
+    return kind if isinstance(kind, str) else None
 
 
 def woocommerce_sku(product_id: uuid.UUID) -> str:
@@ -132,27 +179,42 @@ class WooCommercePublishService:
         product = await self._load_product(product_id)
         client = self.connections.client_for(store)
 
-        terms = offer_terms(
-            product,
-            publish_quantity=await StockSettingsService(self.session).publish_quantity(),
-        )
+        publish_quantity = await StockSettingsService(self.session).publish_quantity()
         title, description = listing_text(product, channel="woocommerce")
         sku = woocommerce_sku(product.id)
-        body: dict[str, Any] = {
-            "name": title,
-            "type": "simple",
-            "description": description,
-            "sku": sku,
-            "regular_price": f"{terms.price:.2f}",
-            "manage_stock": True,
-            "stock_quantity": terms.quantity,
-        }
+        body: dict[str, Any] = {"name": title, "description": description, "sku": sku}
 
         existing = await self.listings.get_for_product(store_id=store.id, product_id=product.id)
-        remote_id = await self._find_remote(client, existing, sku)
+        remote_id, remote_type = await self._find_remote(client, existing, sku)
+        variants = live_variants(product)
+        variable: VariableTerms | None = None
+        if len(variants) > 1 or (variants and remote_type == _VARIABLE):
+            variable = variable_terms(variants, publish_quantity=publish_quantity)
+            body["type"] = _VARIABLE
+            # Stock is kept per variation; a parent-level figure would
+            # override them all.
+            body["manage_stock"] = False
+            body["attributes"] = [
+                {
+                    "name": name,
+                    "position": position,
+                    "visible": True,
+                    "variation": True,
+                    "options": list(options),
+                }
+                for position, (name, options) in enumerate(variable.attributes)
+            ]
+        else:
+            terms = offer_terms(product, publish_quantity=publish_quantity)
+            body["type"] = "simple"
+            body["regular_price"] = f"{terms.price:.2f}"
+            body["manage_stock"] = True
+            body["stock_quantity"] = terms.quantity
+
         sent_status: str | None = "draft" if as_draft else _LIVE_STATUS
         if remote_id is None:
-            body["status"] = sent_status
+            # A variable product is not shown until it has variations.
+            body["status"] = "draft" if variable is not None else sent_status
             body["images"] = [{"src": url} for url in image_urls(product)[:MAX_IMAGES]]
             remote = await client.post("/products", body)
         else:
@@ -164,6 +226,14 @@ class WooCommercePublishService:
         if not isinstance(remote, dict) or "id" not in remote:
             raise WooCommerceRejectedError("WooCommerce did not return the product.")
         external_id = str(remote["id"])
+
+        variant_map: dict[str, str] = {}
+        if variable is not None:
+            variant_map = await self._write_variations(client, external_id, variable)
+            if remote_id is None and not as_draft:
+                remote = await client.put(f"/products/{external_id}", {"status": _LIVE_STATUS})
+                if not isinstance(remote, dict):
+                    raise WooCommerceRejectedError("WooCommerce did not return the product.")
         # The store's answer is the record. It can differ from the request: a
         # key whose WordPress user may not publish gets ``pending``, and a
         # draft-mode update keeps whatever status the product has there.
@@ -184,6 +254,7 @@ class WooCommercePublishService:
         values: dict[str, Any] = {
             "external_product_id": external_id,
             "external_sku": sku,
+            "external_variant_map": variant_map,
             "storefront_url": url or None,
             "admin_url": admin_url,
             "online_store_published": live if remote_status is not None else None,
@@ -212,6 +283,7 @@ class WooCommercePublishService:
             store_id=str(store.id),
             created=remote_id is None,
             remote_status=remote_status,
+            variations=len(variant_map),
         )
         return WooCommercePublishResult(
             listing=listing,
@@ -222,23 +294,111 @@ class WooCommercePublishService:
             admin_url=admin_url,
         )
 
+    async def _write_variations(
+        self, client: WooCommerceClient, parent_id: str, terms: VariableTerms
+    ) -> dict[str, str]:
+        """Bring the store's variations in line with the draft's variants.
+
+        Returns variant id -> variation id for the variants now on sale.
+        Raises when the store refuses any one of them: a listing must not
+        be recorded as published with a variation missing.
+        """
+        remote_by_sku: dict[str, dict[str, Any]] = {}
+        page = 1
+        while True:
+            rows = await client.get(
+                f"/products/{parent_id}/variations",
+                {"per_page": str(BATCH_LIMIT), "page": str(page)},
+            )
+            if not isinstance(rows, list):
+                raise WooCommerceRejectedError("WooCommerce did not return the variations.")
+            for row in rows:
+                if isinstance(row, dict) and row.get("sku") and "id" in row:
+                    remote_by_sku[str(row["sku"])] = row
+            if len(rows) < BATCH_LIMIT:
+                break
+            page += 1
+
+        create: list[dict[str, Any]] = []
+        update: list[dict[str, Any]] = []
+        variant_map: dict[str, str] = {}
+        for variation in terms.variations:
+            item: dict[str, Any] = {
+                "sku": variation.sku,
+                "regular_price": f"{variation.price:.2f}",
+                "manage_stock": True,
+                "stock_quantity": variation.quantity,
+                "status": _LIVE_STATUS,
+                "attributes": [
+                    {"name": name, "option": option} for name, option in variation.options
+                ],
+            }
+            found = remote_by_sku.get(variation.sku)
+            if found is None:
+                # On create only, for the reason the parent's images are.
+                image = variation.variant.image_url or ""
+                if image.startswith("https://"):
+                    item["image"] = {"src": image}
+                create.append(item)
+            else:
+                variant_map[str(variation.variant.id)] = str(found["id"])
+                update.append({"id": found["id"], **item})
+
+        on_sale = {variation.sku for variation in terms.variations}
+        for remote_sku, row in remote_by_sku.items():
+            ours = remote_sku.startswith(VARIATION_SKU_PREFIX)
+            if ours and remote_sku not in on_sale and row.get("status") != _VARIATION_OFF:
+                update.append({"id": row["id"], "status": _VARIATION_OFF})
+
+        sku_to_variant = {v.sku: str(v.variant.id) for v in terms.variations}
+        operations = [("create", item) for item in create] + [("update", item) for item in update]
+        for start in range(0, len(operations), BATCH_LIMIT):
+            chunk = operations[start : start + BATCH_LIMIT]
+            payload: dict[str, Any] = {}
+            for kind, item in chunk:
+                payload.setdefault(kind, []).append(item)
+            answer = await client.post(f"/products/{parent_id}/variations/batch", payload)
+            errors = batch_errors(answer)
+            if errors:
+                raise WooCommerceRejectedError(f"WooCommerce: {errors[0][:300]}")
+            sent = [item["sku"] for kind, item in chunk if kind == "create"]
+            made = answer.get("create") or []
+            if len(made) != len(sent):
+                raise WooCommerceRejectedError(
+                    "WooCommerce did not confirm every variation it was sent."
+                )
+            # Answers come back in the order sent; the SKU is checked when
+            # the store echoes it, and a mismatch is refused, not guessed.
+            for sent_sku, row in zip(sent, made, strict=True):
+                if not isinstance(row, dict) or not row.get("id"):
+                    raise WooCommerceRejectedError(
+                        "WooCommerce did not confirm every variation it was sent."
+                    )
+                if row.get("sku") not in (None, "", sent_sku):
+                    raise WooCommerceRejectedError(
+                        "WooCommerce answered with a different variation than was sent."
+                    )
+                variant_map[sku_to_variant[sent_sku]] = str(row["id"])
+        return variant_map
+
     async def _find_remote(
         self, client: WooCommerceClient, existing: StoreListing | None, sku: str
-    ) -> str | None:
-        """The store's product for this draft, if one exists already."""
+    ) -> tuple[str | None, str | None]:
+        """The store's product for this draft, if one exists already, and
+        the product type the store has it as."""
         if existing is not None and existing.external_product_id:
             try:
                 found = await client.get(f"/products/{existing.external_product_id}")
             except WooCommerceRejectedError:
                 found = None  # deleted in WordPress; fall through to the SKU search
             if isinstance(found, dict) and found.get("status") != "trash":
-                return str(existing.external_product_id)
+                return str(existing.external_product_id), _type_of(found)
         matches = await client.get("/products", {"sku": sku})
         if isinstance(matches, list):
             for match in matches:
                 if isinstance(match, dict) and match.get("sku") == sku and "id" in match:
-                    return str(match["id"])
-        return None
+                    return str(match["id"]), _type_of(match)
+        return None, None
 
     async def _load_product(self, product_id: uuid.UUID) -> Product:
         result = await self.session.execute(

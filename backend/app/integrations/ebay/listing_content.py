@@ -46,7 +46,8 @@ def ebay_sku(product_id: uuid.UUID, country: str) -> str:
     return f"dp-{country.lower()}-{product_id}"
 
 
-def _live_variants(product: Product) -> list[ProductVariant]:
+def live_variants(product: Product) -> list[ProductVariant]:
+    """The variants a channel may sell: enabled and not removed."""
     return [
         v
         for v in product.variants
@@ -66,7 +67,7 @@ def offer_terms(product: Product, *, publish_quantity: int | None = None) -> Off
     never the supplier ``list_price`` fallback Shopify publish tolerates:
     eBay must not receive a supplier's reference price as the listing price.
     """
-    variants = _live_variants(product)
+    variants = live_variants(product)
     if len(variants) > 1:
         return OfferTerms(None, None, 0, None, multiple_variants=True)
     if variants:

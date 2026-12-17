@@ -170,8 +170,8 @@ test("ticked products are uploaded and each one's result is shown", async ({ pag
         ...queued.items[1],
         state: "needs_attention",
         productId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-        errorCode: "woocommerce_multiple_variants",
-        errorMessage: "WooCommerce publishing supports one variant for now.",
+        errorCode: "price_missing",
+        errorMessage: "Set a selling price on the Pricing tab for this store.",
       },
       {
         ...queued.items[2],
@@ -210,7 +210,7 @@ test("ticked products are uploaded and each one's result is shown", async ({ pag
   );
   const held = page.getByTestId("category-import-result-1005006000000003");
   await expect(held).toContainText("Imported, not uploaded");
-  await expect(held).toContainText("WooCommerce publishing supports one variant for now.");
+  await expect(held).toContainText("Set a selling price on the Pricing tab for this store.");
   await expect(held.getByRole("link", { name: "Open the draft" })).toHaveAttribute(
     "href",
     "/drafts/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",

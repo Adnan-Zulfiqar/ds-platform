@@ -26,12 +26,14 @@ from app.integrations.ebay.exceptions import EbayRateLimitedError, EbaySellerApi
 from app.integrations.ebay.listing_content import (
     image_urls,
     listing_text,
+    live_variants,
     offer_terms,
 )
 from app.integrations.ebay.product_details import EbayProductDetailsService
 from app.integrations.shopify.service import ShopifyService
 from app.integrations.shopify.sync import ShopifySyncService
 from app.integrations.woocommerce.connection import is_usable as woocommerce_usable
+from app.integrations.woocommerce.variations import variable_terms
 from app.models.integration import IntegrationStatus
 from app.models.product import Product
 from app.models.store import Store, StorePlatform, StoreStatus
@@ -72,7 +74,6 @@ CODE_EBAY_CATEGORY_MISSING = "ebay_category_missing"
 CODE_EBAY_ASPECTS_MISSING = "ebay_aspects_missing"
 CODE_EBAY_REQUIREMENTS_UNAVAILABLE = "ebay_requirements_unavailable"
 CODE_EBAY_MULTIPLE_VARIANTS = "ebay_multiple_variants"
-CODE_WOOCOMMERCE_MULTIPLE_VARIANTS = "woocommerce_multiple_variants"
 #: A recommendation, not a blocker: the channel gets a cleaned or
 #: shortened title, and the message quotes it (owner request
 #: 2026-10-12). Replaced the eBay-only ``ebay_title_too_long`` blocker.
@@ -281,10 +282,16 @@ class PublishReadinessService(BaseService):
     def _woocommerce_blockers(self, *, product: Product, store: Store) -> list[PublishCheckItem]:
         """What a WooCommerce publish needs (Track E7, W2).
 
-        Same content rules as eBay (one variant, the merchant's own selling
-        price in the store's verified currency, stock on hand), through the
-        same ``listing_content`` helpers the publish uses. Images are not
-        required: WooCommerce accepts a product without one.
+        The merchant's own selling price in the store's verified currency
+        and stock on hand, through the same helpers the publish uses.
+        Images are not required: WooCommerce accepts a product without one.
+
+        Unlike eBay, several enabled variants are not a blocker here: they
+        are published as a variable product (owner decision 2026-12-17).
+        Every enabled variant then needs its own price in the store's
+        currency, because each becomes something a shopper can buy. Stock
+        is asked of the product, not of each variant: a variation with
+        none is listed as out of stock, which is the truth.
         """
         if not woocommerce_usable(store):
             return [
@@ -302,18 +309,52 @@ class PublishReadinessService(BaseService):
         items: list[PublishCheckItem] = []
         terms = offer_terms(product)
         if terms.multiple_variants:
-            items.append(
-                PublishCheckItem(
-                    code=CODE_WOOCOMMERCE_MULTIPLE_VARIANTS,
-                    message=(
-                        "WooCommerce publishing supports one variant for now. Disable the "
-                        "other variants, or publish this product to Shopify."
-                    ),
-                    field="variants",
-                    section="variants",
-                    action="Go to Options & variants",
-                )
+            variable = variable_terms(live_variants(product))
+            total = len(variable.variations)
+            store_currency = normalise_currency(store.currency)
+            foreign = sorted(
+                str(c or "an unrecorded currency")
+                for c in variable.currencies
+                if c != store_currency
             )
+            if variable.unpriced:
+                items.append(
+                    PublishCheckItem(
+                        code=CODE_PRICE_MISSING,
+                        message=(
+                            f"{variable.unpriced} of {total} enabled variants have no "
+                            "selling price. Set one on the Pricing tab for this store, "
+                            "or disable the variants you do not want to sell."
+                        ),
+                        field="sellPrice",
+                        section="pricing",
+                        action="Go to Pricing",
+                    )
+                )
+            if foreign:
+                items.append(
+                    PublishCheckItem(
+                        code=CODE_SELLING_CURRENCY_MISMATCH,
+                        message=(
+                            f"Some variant prices are in {', '.join(foreign)}, "
+                            f"but this WooCommerce store sells in {store.currency}. "
+                            "Recalculate pricing for this store on the Pricing tab."
+                        ),
+                        field="sellPrice",
+                        section="pricing",
+                        action="Go to Pricing",
+                    )
+                )
+            if variable.in_stock == 0:
+                items.append(
+                    PublishCheckItem(
+                        code=CODE_QUANTITY_MISSING,
+                        message="Add at least one item in stock before publishing.",
+                        field="stockQuantity",
+                        section="inventory",
+                        action="Go to Stock",
+                    )
+                )
         else:
             if terms.price is None or terms.price <= 0:
                 items.append(

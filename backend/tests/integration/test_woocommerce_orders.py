@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.integrations.woocommerce import client as woo
 from app.models.order import FulfillmentStatus, Order, OrderItem, OrderSource, PaymentStatus
+from app.models.product import ProductVariant
 from tests.integration.test_ebay_c1_api import auth_header, register, token_with_roles
 from tests.integration.test_woocommerce_publish import CONNECT, FakeWoo, draft
 
@@ -189,3 +190,56 @@ async def test_only_admins_import_and_only_their_own_stores(
     assert (
         await client.post(import_url(str(uuid.uuid4())), headers=auth_header(owner))
     ).status_code == 404
+
+
+async def test_an_order_for_a_variation_names_the_exact_variant_sold(
+    client: AsyncClient, db_session: AsyncSession, shop: OrderingFakeWoo
+) -> None:
+    """A variable product's order line carries the variation's SKU, not the
+    parent's. Without the variant a supplier order cannot tell which
+    AliExpress SKU to buy."""
+    owner = await register(client)
+    store_id = await connect(client, owner)
+    product_id = await draft(db_session, owner)
+    tenant_id = uuid.UUID(str(owner["identity"]["tenant"]["id"]))
+    variant = ProductVariant(
+        tenant_id=tenant_id, product_id=product_id, external_variant_id="sku-1", label="Size: L"
+    )
+    db_session.add(variant)
+    await db_session.flush()
+    shop.orders = [woo_order(1, sku=f"dpv-{variant.id}")]
+
+    response = await client.post(import_url(store_id), headers=auth_header(owner))
+
+    assert response.status_code == 200, response.text
+    item = await db_session.scalar(
+        sa.select(OrderItem).join(Order).where(Order.external_id == f"{store_id}:1")
+    )
+    assert item is not None
+    assert (item.product_id, item.variant_id) == (product_id, variant.id)
+
+
+async def test_another_workspaces_variant_id_in_a_sku_resolves_to_nothing(
+    client: AsyncClient, db_session: AsyncSession, shop: OrderingFakeWoo
+) -> None:
+    other = await register(client)
+    foreign_product = await draft(db_session, other)
+    foreign = ProductVariant(
+        tenant_id=uuid.UUID(str(other["identity"]["tenant"]["id"])),
+        product_id=foreign_product,
+        external_variant_id="sku-1",
+    )
+    db_session.add(foreign)
+    await db_session.flush()
+    owner = await register(client)
+    store_id = await connect(client, owner)
+    shop.orders = [woo_order(1, sku=f"dpv-{foreign.id}")]
+
+    response = await client.post(import_url(store_id), headers=auth_header(owner))
+
+    assert response.status_code == 200, response.text
+    order = await db_session.scalar(sa.select(Order).where(Order.external_id == f"{store_id}:1"))
+    assert order is not None
+    item = await db_session.scalar(sa.select(OrderItem).where(OrderItem.order_id == order.id))
+    assert item is not None
+    assert (item.product_id, item.variant_id) == (None, None)

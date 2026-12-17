@@ -9,7 +9,9 @@ Shopify and eBay stores. Choosing it sends readiness and publish to
 `/integrations/woocommerce/publish-readiness` and `/publish`, which are
 admin-only like the other channels.
 
-The draft becomes a **simple** WooCommerce product:
+A draft with one enabled variant (or none) becomes a **simple**
+WooCommerce product; a draft with several becomes a **variable** product
+(see "Several variants" below). The simple product:
 
 | Field | Value |
 |---|---|
@@ -25,10 +27,14 @@ The draft becomes a **simple** WooCommerce product:
 - **The store must be connected through the verified W1 path:** keys
   present, plus the currency stamp that only the verified connect writes.
   A store whose keys came from the generic store endpoint is refused.
-- **One variant.** Variable products are a later stage.
+- **Any number of enabled variants** (since 2026-12-17; eBay still takes
+  one). The `woocommerce_multiple_variants` blocker no longer exists.
 - **A selling price** in the store's verified currency. As with eBay, it is
-  never the supplier's list price.
-- **At least one item in stock.**
+  never the supplier's list price. With several variants, **every enabled
+  variant** needs one: `price_missing` says how many do not, and
+  `selling_currency_mismatch` names the other currencies.
+- **At least one item in stock.** With several variants, at least one of
+  them; a variant with none is listed as out of stock.
 - **A title.**
 - **Destination:** the same check as the other channels.
 - **No image requirement.** WooCommerce accepts a product without one.
@@ -71,6 +77,60 @@ product's WordPress edit screen, built from the connected store address.
 Review & publish shows a "Save as a WooCommerce draft" checkbox when the
 chosen store is a WooCommerce store.
 
+## Several variants: a variable product (owner decision 2026-12-17)
+
+| On the store | Value |
+|---|---|
+| Parent `type` | `variable`; `sku` `dp-<product id>`, as for a simple product |
+| Parent stock | not managed (`manage_stock: false`); each variation keeps its own |
+| Parent `attributes` | from the variants' options, each marked `variation: true` |
+| One variation per enabled variant | `sku` `dpv-<variant id>`, `regular_price`, `manage_stock: true`, `stock_quantity` (through the stock setting), `attributes`, and on create `image` |
+
+Variations are written with `POST /products/{id}/variations/batch`, at most
+100 objects a request, after `GET /products/{id}/variations` has listed what
+the store already has.
+
+- **Attributes come from the variant label.** The import stores each
+  AliExpress SKU's options as `Color: Beige / Material: CANVAS`. That is used
+  as attributes only when every enabled variant has the same attribute names
+  and no two share a combination. Otherwise the product gets one attribute,
+  `Option`, whose values are the variant labels (told apart with ` (2)` when
+  two read the same). The parent's attributes are replaced on every publish,
+  so an attribute added to the parent in WordPress is lost on republish.
+- **Republishing never duplicates.** A variation is matched by SKU, so a
+  rerun, or a retry after a lost answer, updates the variation the first
+  attempt made. New variants are created; existing ones updated.
+- **A disabled or removed variant is switched off, not deleted.** Its
+  variation is set to `private` (WordPress's "Enabled" box, unticked): it
+  cannot be bought, past orders keep their link, and enabling the variant
+  again brings the same variation back. Nothing is ever deleted on the store.
+- **Variations the merchant added in WordPress are left alone.** Only SKUs
+  starting `dpv-` are ours.
+- **Variable stays variable.** A product already variable on the store is not
+  turned back into a simple one when the draft is down to one variant; it
+  keeps one enabled variation. A simple product does become variable when
+  its draft gains variants.
+- **A new live product is created as a draft, then published.** A variable
+  product with no variations shows as unavailable, so on a first live
+  publish the parent goes live only after its variations are written (three
+  requests). If the store refuses a variation the publish fails, the parent
+  stays a draft, and the next publish adopts it. On a *re*publish of a live
+  product the parent is updated first, so there is a moment where a new
+  variation is not there yet.
+- **A refusal inside a batch fails the publish.** The batch endpoint answers
+  200 with an `error` on each object it refused. Any one of them raises
+  `woocommerce_rejected` with the store's message.
+- **Draft mode** works as for a simple product: the parent is created as a
+  WooCommerce draft and stays one; its variations are created enabled, so
+  publishing the parent in WordPress is all it takes.
+- **An order for a variation names the exact variant.** The order import
+  reads the line's SKU: `dpv-<variant id>` sets both the product and the
+  variant on the order line (through the tenant-scoped repositories), which
+  is what a supplier order needs to pick the AliExpress SKU. `dp-<product
+  id>` sets the product only, as before.
+- `store_listings.external_variant_map` holds variant id to variation id.
+  No schema change: the column existed for Shopify.
+
 ## Never two products for one draft
 
 Before creating a product, the publish looks for an existing one in this
@@ -89,8 +149,18 @@ creating a second one.
   into the media library on each save, so re-sending them would fill the
   merchant's library with copies. Image changes after the first publish are
   made in WordPress for now.
-- **Simple products only.** A draft with more than one enabled variant is
-  blocked with `woocommerce_multiple_variants`.
+- **Variation images are sent on create only**, for the same reason, and
+  only `https` ones.
+- **Attributes are only as good as the labels.** A label edited by hand
+  into another shape drops the whole product to the single `Option`
+  attribute. Attribute names and values are the supplier's words,
+  untranslated.
+- **No global attributes.** Attributes are created on the product, not as
+  site-wide WooCommerce attributes, so they do not feed the store's layered
+  navigation filters.
+- **One listing request per 100 variations**, plus one batch per 100
+  changes. A product with hundreds of variants is slow on shared hosting;
+  none was tried.
 - **Write permission is not checked in advance.** A read-only key fails at
   the first publish, and the store's own error message is shown.
 - **Price and stock do not follow automatically yet.** That is W3.
@@ -121,7 +191,25 @@ and never to Shopify.
 The same spec checks that the draft checkbox is offered for a WooCommerce
 store only and sends `asDraft: true`.
 
+Variable products: `tests/unit/test_woocommerce_variations.py` (attributes
+from labels and every fallback, per-variation price, stock and SKU, reading
+a batch answer) and `tests/integration/test_woocommerce_variable_products.py`
+(readiness; the parent and one variation per variant; live only after the
+variations exist; draft mode; republish updating in place; adoption by SKU
+after a lost answer; a disabled variant switched off and brought back; a new
+variant added; a merchant's own variation untouched; a refused variation
+failing the publish and a retry recovering; simple staying simple, simple
+becoming variable, variable staying variable).
+
 ## Not verified
 
 A real WooCommerce store. This is an owner item: connect a test site and
-publish one simple product.
+publish one simple product and one with several variants.
+
+**For variable products in particular, nothing has met a real site.** The
+fake store follows the REST API v3 description of the variations
+endpoints. Not established: whether a site accepts product-level
+attributes exactly as sent, that `private` hides a variation in every
+theme, how a real site orders batch answers (the code refuses, rather than
+guesses, if an answer's SKU is not the one sent), and how long a large
+batch takes.
