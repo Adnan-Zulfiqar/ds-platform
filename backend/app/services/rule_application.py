@@ -51,7 +51,12 @@ from app.services.pricing_engine import (
     landed_cost,
 )
 from app.services.rule_resolution import RuleResolution
-from app.services.shipping_rules import ShippingQuote, ShippingSelection, select_shipping
+from app.services.shipping_rules import (
+    REVIEW_NO_QUOTES,
+    ShippingQuote,
+    ShippingSelection,
+    select_shipping,
+)
 
 #: Ceiling on one preview page. A settings screen must never try to load a
 #: 10,000-product catalogue into memory to answer "what would this do".
@@ -308,7 +313,21 @@ class DraftPricingService(BaseService):
                 rule=shipping_resolution.rule,
                 destination_country=destination_country or product.ship_to_country,
             )
-            extra.extend(selection.review_reasons)
+            reasons = selection.review_reasons
+            if (
+                selection.cost is None
+                and pricing.rule is not None
+                and pricing.rule.assume_zero_shipping_when_unknown
+            ):
+                # AliExpress product detail carries no freight quotes, so a
+                # shipping rule always finds none to choose from. A pricing
+                # rule that opted into assuming zero (owner decision
+                # 2026-12-17) means exactly this case: `_price` records the
+                # assumption instead. Without this the opt-in did nothing for
+                # any workspace that also had a shipping rule (production,
+                # 2026-12-18: every pet import was left unpriced).
+                reasons = tuple(r for r in reasons if r != REVIEW_NO_QUOTES)
+            extra.extend(reasons)
             if selection.cost is not None:
                 shipping_cost = selection.cost
 
