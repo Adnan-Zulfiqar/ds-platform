@@ -57,6 +57,7 @@ stock, SKU and (on create) image, written through
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -128,6 +129,28 @@ def woocommerce_sku(product_id: uuid.UUID) -> str:
     """One SKU per draft. A WooCommerce site is one catalogue, so unlike eBay
     there is no marketplace dimension to keep apart."""
     return f"dp-{product_id}"
+
+
+#: AliExpress serves the same ``/kf/`` image from several hosts. WordPress
+#: downloads every image itself and fails the whole product on one refused
+#: download. Measured from the production server on 2026-12-18: ``ae01.alicdn.com``
+#: answered 5 of 10 requests (TLS reset), ``ae-pic-a1.aliexpress-media.com``
+#: 10 of 10, for the same file. So images bound for WooCommerce are sent from
+#: the reliable host. Only ``aeNN.alicdn.com/kf/`` is rewritten; anything else
+#: is sent as it is.
+_ALICDN_HOST = re.compile(r"^ae\d+\.alicdn\.com$")
+_RELIABLE_IMAGE_HOST = "ae-pic-a1.aliexpress-media.com"
+
+
+def fetchable_image_url(url: str) -> str:
+    parts = urlsplit(url)
+    if (
+        parts.scheme == "https"
+        and _ALICDN_HOST.match(parts.hostname or "")
+        and parts.path.startswith("/kf/")
+    ):
+        return parts._replace(netloc=_RELIABLE_IMAGE_HOST).geturl()
+    return url
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +238,9 @@ class WooCommercePublishService:
         if remote_id is None:
             # A variable product is not shown until it has variations.
             body["status"] = "draft" if variable is not None else sent_status
-            body["images"] = [{"src": url} for url in image_urls(product)[:MAX_IMAGES]]
+            body["images"] = [
+                {"src": fetchable_image_url(url)} for url in image_urls(product)[:MAX_IMAGES]
+            ]
             remote = await client.post("/products", body)
         else:
             if as_draft:
@@ -338,7 +363,7 @@ class WooCommercePublishService:
                 # On create only, for the reason the parent's images are.
                 image = variation.variant.image_url or ""
                 if image.startswith("https://"):
-                    item["image"] = {"src": image}
+                    item["image"] = {"src": fetchable_image_url(image)}
                 create.append(item)
             else:
                 variant_map[str(variation.variant.id)] = str(found["id"])

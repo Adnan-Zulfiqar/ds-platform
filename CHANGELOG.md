@@ -10,6 +10,21 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - WooCommerce publish failing on AliExpress images
+
+- **Symptom (production, 2026-12-18):** publishing to a WooCommerce store failed
+  with "Error getting remote image https://ae01.alicdn.com/... cURL error 35".
+  WordPress downloads every image itself and refuses the whole product if one
+  download fails.
+- **Cause:** from the production server `ae01.alicdn.com` answered only 5 of 10
+  requests (TLS reset). For the same files `ae-pic-a1.aliexpress-media.com`
+  answered 10 of 10, and 22 of 22 for the failing product's 11 real images.
+- **Fix:** images sent to WooCommerce (product and new variation images) are
+  rewritten from `aeNN.alicdn.com/kf/...` to `ae-pic-a1.aliexpress-media.com/kf/...`.
+  Other URLs are sent unchanged. Shopify and eBay are unaffected.
+- **Limit:** this depends on AliExpress keeping that host. If it stops
+  answering, the publish error names the image again.
+
 ### Added - WooCommerce variable products (2026-12-17, owner decision)
 
 A draft with several enabled variants now publishes to WooCommerce as a
