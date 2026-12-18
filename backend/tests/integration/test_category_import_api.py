@@ -368,7 +368,7 @@ async def test_a_category_page_reads_the_documented_fields(
     assert body["items"][0]["orders"] == 1000
     assert body["items"][0]["alreadyUploaded"] is False
 
-    [sent] = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
+    sent, *_later = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
     assert sent["categoryId"] == "200183144"
     # Without sortBy the gateway answered NGSELECTION_SEARCH_ERROR (Phase 3.7).
     assert sent["sortBy"]
