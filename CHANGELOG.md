@@ -10,6 +10,19 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - "assume zero shipping" ignored when a shipping rule exists
+
+- **Symptom (production, 2026-12-18):** with the pricing rule's "Treat unknown
+  shipping as zero" on, imports were still left unpriced with
+  `no_shipping_quotes_available`.
+- **Cause:** the workspace also had a global shipping rule. AliExpress product
+  detail carries no freight quotes, so that rule always refused, and its
+  refusal was added on top of the pricing rule's opt-in.
+- **Fix:** when the governing pricing rule assumes zero shipping and the
+  shipping rule found no priced quote, the refusal is dropped and the draft is
+  priced with `shipping_assumed_zero` recorded. The shipping rule is still
+  recorded as governing. Without the opt-in, behaviour is unchanged.
+
 ### Fixed - WooCommerce publish failing on AliExpress images
 
 - **Symptom (production, 2026-12-18):** publishing to a WooCommerce store failed

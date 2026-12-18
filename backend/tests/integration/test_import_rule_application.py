@@ -819,6 +819,51 @@ class TestAssumeZeroShippingOptIn:
         assert product.pricing_assumptions == []
         assert product.landed_cost == FIXTURE_COST + FIXTURE_SHIPPING
 
+    async def test_a_shipping_rule_does_not_undo_the_opt_in(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Production, 2026-12-18: the owner's workspace has a global shipping
+        rule, which finds no AliExpress quotes to choose from. That refusal
+        left every import unpriced although the pricing rule had opted into
+        assuming zero shipping."""
+        headers, _ = await tenant_with_rule(client, monkeypatch, assumeZeroShippingWhenUnknown=True)
+        response = await client.post(
+            f"{RULES}/shipping",
+            json={
+                "name": "Global shipping",
+                "scope": "global",
+                "selectionStrategy": "cheapest_tracked",
+                "destinationCountry": "US",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        assert product.needs_review is False
+        assert "no_shipping_quotes_available" not in product.pricing_review_reasons
+        assert product.pricing_assumptions == ["shipping_assumed_zero"]
+        assert product.applied_shipping_rule_id is not None, "still recorded as governing"
+        variants = await variants_of(db_session, str(product.id))
+        assert all(v.sell_price == v.cost_price * Decimal("1.5") for v in variants)
+
+    async def test_without_the_opt_in_a_shipping_rule_still_flags_missing_quotes(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        headers, _ = await tenant_with_rule(client, monkeypatch)
+        response = await client.post(
+            f"{RULES}/shipping",
+            json={"name": "Global shipping", "scope": "global", "selectionStrategy": "cheapest"},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+
+        product = await load(db_session, (await import_product(client, headers))["id"])
+
+        assert product.sell_price is None
+        assert "no_shipping_quotes_available" in product.pricing_review_reasons
+
     async def test_every_rule_priced_variant_carries_its_selling_currency(
         self, client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
