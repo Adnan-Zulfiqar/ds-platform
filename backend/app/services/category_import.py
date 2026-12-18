@@ -25,6 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppError, NotFoundError, ValidationError
 from app.integrations.aliexpress.catalog import (
     Category,
+    SearchPage,
+    SearchProduct,
     parse_categories,
     parse_feed_names,
     parse_text_search,
@@ -59,6 +61,14 @@ _SEARCH_METHOD = "aliexpress.ds.text.search"
 #: ``sortBy``. Most-ordered first is also what a merchant picking products
 #: from a category wants to see.
 _SEARCH_SORT = "orders,desc"
+
+#: Measured live 2026-12-18: the search never returns more than this many
+#: products per page, whatever ``pageSize`` asks for (21, 24 and 25 all gave
+#: 20; 50 was refused).
+_SEARCH_PAGE_MAX = 20
+
+#: The refusal a top-level category gets without a keyword (measured live).
+_NEEDS_KEYWORD = "RECOMMEND_ERROR"
 
 #: Failures that are about the workspace's access to AliExpress, not about
 #: the category search. They keep their own code and message (reconnect,
@@ -234,19 +244,99 @@ class CategoryImportService(BaseService):
     async def _search_category(
         self, *, category_id: int, page: int, country: str, currency: str
     ) -> tuple[list[tuple[str, Any, Any, Any, Any, Any, Any]], bool]:
-        try:
-            payload = await self._call(
-                _SEARCH_METHOD,
-                {
-                    "categoryId": str(category_id),
-                    "sortBy": _SEARCH_SORT,
-                    "pageIndex": str(page),
-                    "pageSize": str(CATEGORY_IMPORT_PAGE_SIZE),
-                    "countryCode": country,
-                    "currency": currency,
-                    "local": "en_US",
-                },
+        """One page of 25, assembled from AliExpress's own pages.
+
+        Measured live on 2026-12-18: the search returns at most
+        ``_SEARCH_PAGE_MAX`` (20) products whatever ``pageSize`` asks for, and
+        ``pageIndex`` counts its own pages. Asking for 25 therefore showed 20,
+        and the next page started at the 21st, so nothing was lost but the
+        owner's "25 at a time" was not met. The page is now cut from the
+        AliExpress pages that cover it (one or two requests).
+        """
+        size = CATEGORY_IMPORT_PAGE_SIZE
+        first = (page - 1) * size
+        ae_page = first // _SEARCH_PAGE_MAX + 1
+        skip = first - (ae_page - 1) * _SEARCH_PAGE_MAX
+        keyword: str | None = None
+        found: list[SearchProduct] = []
+        total: int | None = None
+        exhausted = False
+        while len(found) < size:
+            result, keyword = await self._search_page(
+                category_id=category_id,
+                ae_page=ae_page,
+                keyword=keyword,
+                country=country,
+                currency=currency,
             )
+            total = result.total_count
+            found.extend(result.products[skip:])
+            skip = 0
+            if len(result.products) < _SEARCH_PAGE_MAX:
+                exhausted = True
+                break
+            ae_page += 1
+        found = found[:size]
+        has_next = total > page * size if total is not None else not exhausted
+        return (
+            [
+                (p.external_id, p.title, p.image_url, p.price, p.currency, p.orders, p.rating)
+                for p in found
+            ],
+            has_next,
+        )
+
+    async def _search_page(
+        self,
+        *,
+        category_id: int,
+        ae_page: int,
+        keyword: str | None,
+        country: str,
+        currency: str,
+    ) -> tuple[SearchPage, str | None]:
+        """One AliExpress search page, and the keyword it needed (if any).
+
+        Measured live on 2026-12-18: a top-level category alone (Pet Products,
+        100006664) is refused with ``RECOMMEND_ERROR``; the same category
+        with its own name as ``keyWord`` answers 5,286 products. So a
+        ``RECOMMEND_ERROR`` is retried once with the category's name, and
+        the keyword is then kept for the following pages.
+        """
+        params = {
+            "categoryId": str(category_id),
+            "sortBy": _SEARCH_SORT,
+            "pageIndex": str(ae_page),
+            "pageSize": str(_SEARCH_PAGE_MAX),
+            "countryCode": country,
+            "currency": currency,
+            "local": "en_US",
+        }
+        if keyword is not None:
+            params["keyWord"] = keyword
+        payload = await self._search_call(category_id, params)
+        if text_search_refused(payload):
+            code, _message = text_search_status(payload)
+            if code == _NEEDS_KEYWORD and keyword is None:
+                name = await self._category_name(category_id)
+                if name:
+                    payload = await self._search_call(category_id, {**params, "keyWord": name})
+                    keyword = name
+                    if not text_search_refused(payload):
+                        return parse_text_search(payload), keyword
+                    code, _message = text_search_status(payload)
+            self.logger.warning(
+                "aliexpress_category_search_unavailable",
+                category_id=category_id,
+                upstream_code=code,
+                error="refused_in_body",
+            )
+            raise AliExpressCategorySearchUnavailableError(upstream_code=code)
+        return parse_text_search(payload), keyword
+
+    async def _search_call(self, category_id: int, params: dict[str, str]) -> dict[str, Any]:
+        try:
+            return await self._call(_SEARCH_METHOD, params)
         except _ACCESS_ERRORS:
             raise
         except AliExpressError as exc:
@@ -260,28 +350,11 @@ class CategoryImportService(BaseService):
             )
             raise AliExpressCategorySearchUnavailableError(upstream_code=exc.upstream_code) from exc
 
-        if text_search_refused(payload):
-            code, _message = text_search_status(payload)
-            self.logger.warning(
-                "aliexpress_category_search_unavailable",
-                category_id=category_id,
-                upstream_code=code,
-                error="refused_in_body",
-            )
-            raise AliExpressCategorySearchUnavailableError(upstream_code=code)
-
-        result = parse_text_search(payload)
-        if result.total_count is not None:
-            has_next = result.total_count > page * CATEGORY_IMPORT_PAGE_SIZE
-        else:
-            has_next = len(result.products) >= CATEGORY_IMPORT_PAGE_SIZE
-        return (
-            [
-                (p.external_id, p.title, p.image_url, p.price, p.currency, p.orders, p.rating)
-                for p in result.products
-            ],
-            has_next,
-        )
+    async def _category_name(self, category_id: int) -> str | None:
+        for category in await self.categories():
+            if category.category_id == category_id:
+                return category.category_name
+        return None
 
     # -- Starting and reading a batch ---------------------------------------
 

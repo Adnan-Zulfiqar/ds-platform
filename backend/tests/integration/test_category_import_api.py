@@ -103,6 +103,40 @@ def shop(monkeypatch: pytest.MonkeyPatch) -> UsdWoo:
     return fake
 
 
+def paged_catalogue(total: int, *, needs_keyword: bool = False) -> Any:
+    """A category search that pages the way the live one was measured to
+    (2026-12-18): at most 20 products per page whatever ``pageSize`` asks
+    for, ``pageIndex`` counting those pages. With ``needs_keyword`` a search
+    by category alone is refused with ``RECOMMEND_ERROR``, as Pet Products
+    was."""
+
+    def answer(params: dict[str, str]) -> dict[str, Any]:
+        if needs_keyword and not params.get("keyWord"):
+            return {"aliexpress_ds_text_search_response": {"code": "RECOMMEND_ERROR"}}
+        size = min(int(params["pageSize"]), 20)
+        first = (int(params["pageIndex"]) - 1) * size
+        return {
+            "aliexpress_ds_text_search_response": {
+                "code": "00",
+                "data": {
+                    "totalCount": total,
+                    "products": {
+                        "selection_search_product": [
+                            {"itemId": str(1005007000000000 + n), "title": f"Item {n}"}
+                            for n in range(first, min(first + size, total))
+                        ]
+                    },
+                },
+            }
+        }
+
+    return answer
+
+
+def catalogue_id(n: int) -> str:
+    return str(1005007000000000 + n)
+
+
 class Supplier:
     """AliExpress, as far as these tests need it."""
 
@@ -125,6 +159,8 @@ class Supplier:
         if method == "aliexpress.ds.recommend.feed.get":
             return httpx.Response(200, json=FEED_PAYLOAD)
         if method == "aliexpress.ds.text.search":
+            if callable(self.search):
+                return httpx.Response(200, json=self.search(params))
             return httpx.Response(200, json=self.search)
         if method == "aliexpress.ds.product.get":
             return self._product(params.get("product_id", ""))
@@ -301,10 +337,36 @@ async def test_categories_are_listed_with_their_parents(
     assert {"id": 200183144, "name": "Canned Food1", "parentId": 2} in rows
 
 
-async def test_a_category_page_asks_for_25_sorted_in_the_stores_currency(
+async def test_a_category_page_reads_the_documented_fields(
     client: AsyncClient, supplier: Supplier, shop: UsdWoo
 ) -> None:
     _owner, headers, store_id = await workspace(client)
+
+    response = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "categoryId": 200183144},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "category"
+    assert [item["externalId"] for item in body["items"]] == [ONE_VARIANT, MANY_VARIANTS, GONE]
+    assert body["items"][0]["orders"] == 1000
+    assert body["items"][0]["alreadyUploaded"] is False
+
+    [sent] = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
+    assert sent["categoryId"] == "200183144"
+    # Without sortBy the gateway answered NGSELECTION_SEARCH_ERROR (Phase 3.7).
+    assert sent["sortBy"]
+    assert sent["currency"] == "USD"
+
+
+async def test_a_category_page_is_25_products_cut_from_aliexpresss_pages_of_20(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    supplier.search = paged_catalogue(61)
 
     response = await client.get(
         f"{BASE}/products",
@@ -314,20 +376,53 @@ async def test_a_category_page_asks_for_25_sorted_in_the_stores_currency(
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["source"] == "category"
     assert body["page"] == 2 and body["pageSize"] == 25
-    # 61 in total: a third page exists after the second.
-    assert body["hasNext"] is True
-    assert [item["externalId"] for item in body["items"]] == [ONE_VARIANT, MANY_VARIANTS, GONE]
-    assert body["items"][0]["orders"] == 1000
-    assert body["items"][0]["alreadyUploaded"] is False
+    assert [item["externalId"] for item in body["items"]] == [
+        catalogue_id(n) for n in range(25, 50)
+    ]
+    assert body["hasNext"] is True  # 61 in total: a third page follows
+    sent = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
+    assert [(c["pageIndex"], c["pageSize"]) for c in sent] == [("2", "20"), ("3", "20")]
 
-    [sent] = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
-    assert sent["categoryId"] == "200183144"
-    assert sent["pageIndex"] == "2" and sent["pageSize"] == "25"
-    # Without sortBy the gateway answered NGSELECTION_SEARCH_ERROR (Phase 3.7).
-    assert sent["sortBy"]
-    assert sent["currency"] == "USD"
+
+async def test_consecutive_pages_neither_skip_nor_repeat_a_product(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    _owner, headers, store_id = await workspace(client)
+    supplier.search = paged_catalogue(61)
+
+    seen: list[str] = []
+    for page in (1, 2, 3):
+        response = await client.get(
+            f"{BASE}/products",
+            params={"storeId": store_id, "categoryId": 2, "page": page},
+            headers=headers,
+        )
+        seen += [item["externalId"] for item in response.json()["items"]]
+
+    assert seen == [catalogue_id(n) for n in range(61)]
+    assert response.json()["hasNext"] is False
+
+
+async def test_a_top_level_category_is_searched_by_its_name_when_aliexpress_asks(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    """Live 2026-12-18: Pet Products alone answered RECOMMEND_ERROR; with
+    its name as the keyword it answered 5,286 products."""
+    _owner, headers, store_id = await workspace(client)
+    supplier.search = paged_catalogue(30, needs_keyword=True)
+
+    response = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "categoryId": 2, "page": 1},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()["items"]) == 25
+    searched = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
+    assert "keyWord" not in searched[0]
+    assert {c.get("keyWord") for c in searched[1:]} == {"Food"}
 
 
 async def test_the_last_page_has_no_next(
