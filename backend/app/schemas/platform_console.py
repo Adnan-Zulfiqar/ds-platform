@@ -13,7 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from app.schemas.base import CamelCaseModel
 
@@ -429,6 +429,7 @@ class WorkspaceBillingRead(CamelCaseModel):
     plan_override: str | None
     plan_override_ai: bool
     plan_override_until: datetime | None
+    plan_override_permanent: bool = False
     plan_override_reason: str | None
     billing_enforced: bool
     flags: list[FeatureFlagStateRead]
@@ -441,7 +442,16 @@ class TrialExtension(WorkspaceChangeReason):
 class PlanOverride(WorkspaceChangeReason):
     plan: Literal["starter", "growth", "pro"]
     ai: bool = False
-    days: int = Field(ge=1, le=365)
+    #: Required unless ``permanent``; the two are exclusive, so a missing
+    #: ``days`` can never be read as "forever" by accident.
+    days: int | None = Field(default=None, ge=1, le=365)
+    permanent: bool = False
+
+    @model_validator(mode="after")
+    def _days_or_permanent(self) -> PlanOverride:
+        if self.permanent == (self.days is not None):
+            raise ValueError("Give days, or set permanent, but not both.")
+        return self
 
 
 class FlagOverride(WorkspaceChangeReason):

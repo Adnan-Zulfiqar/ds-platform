@@ -843,6 +843,15 @@ class PlatformJobActions(PlatformWorkspaceActions):
 #: The longest an operator may extend a trial or override a plan at once.
 MAX_TRIAL_EXTENSION_DAYS = 90
 MAX_PLAN_OVERRIDE_DAYS = 365
+#: A permanent override is stored as an end date no clock will reach, rather
+#: than as NULL: NULL already means "no override", and the entitlement check
+#: (``BillingService.entitlement``) then needs no second rule. Used for the
+#: operator's own and other complimentary workspaces (owner request 2026-12-18).
+PERMANENT_PLAN_OVERRIDE_UNTIL = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+
+
+def is_permanent_override(until: datetime | None) -> bool:
+    return until is not None and until >= PERMANENT_PLAN_OVERRIDE_UNTIL
 
 
 @dataclass(frozen=True, slots=True)
@@ -897,11 +906,13 @@ class PlatformBillingActions(PlatformWorkspaceActions):
 
     @_audited_failure("workspace_plan_override_set")
     async def set_plan_override(
-        self, *, plan: str, ai: bool, days: int, reason: str
+        self, *, plan: str, ai: bool, days: int | None, reason: str, permanent: bool = False
     ) -> TenantSubscription:
         if plan not in PLANS:
             raise ValidationError(f"Unknown plan: {plan}.")
-        if not 1 <= days <= MAX_PLAN_OVERRIDE_DAYS:
+        if permanent == (days is not None):
+            raise ValidationError("Give a number of days or make the override permanent.")
+        if days is not None and not 1 <= days <= MAX_PLAN_OVERRIDE_DAYS:
             raise ValidationError(f"An override lasts 1-{MAX_PLAN_OVERRIDE_DAYS} days.")
         row = await self._subscription()
         before = {
@@ -911,14 +922,17 @@ class PlatformBillingActions(PlatformWorkspaceActions):
         }
         row.plan_override = plan
         row.plan_override_ai = ai
-        row.plan_override_until = datetime.now(UTC) + timedelta(days=days)
+        row.plan_override_until = (
+            PERMANENT_PLAN_OVERRIDE_UNTIL
+            if days is None
+            else datetime.now(UTC) + timedelta(days=days)
+        )
         row.plan_override_reason = reason[:500]
         await self.session.flush()
+        ends = " permanently" if days is None else f" until {row.plan_override_until:%d %B %Y}"
         await self._notify(
             "DropPilot support changed your plan",
-            f"Your workspace has the {plan} plan"
-            f"{' with the AI add-on' if ai else ''} until "
-            f"{row.plan_override_until:%d %B %Y}.",
+            f"Your workspace has the {plan} plan{' with the AI add-on' if ai else ''}{ends}.",
         )
         await self._audit(
             "workspace_plan_override_set",
@@ -926,7 +940,12 @@ class PlatformBillingActions(PlatformWorkspaceActions):
             target_id=row.id,
             reason=reason,
             before=before,
-            after={"plan": plan, "ai": ai, "until": row.plan_override_until.isoformat()},
+            after={
+                "plan": plan,
+                "ai": ai,
+                "until": row.plan_override_until.isoformat(),
+                "permanent": days is None,
+            },
         )
         return row
 

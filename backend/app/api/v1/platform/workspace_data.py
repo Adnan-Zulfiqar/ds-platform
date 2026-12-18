@@ -69,6 +69,7 @@ from app.services.platform_workspace import (
     PlatformWorkspaceActions,
     PlatformWorkspaceService,
     WorkspaceUserView,
+    is_permanent_override,
 )
 from app.tasks.integrations.channels import push_price_quantity_after_commit
 
@@ -962,6 +963,7 @@ async def _billing_read(
         plan_override=row.plan_override if row else None,
         plan_override_ai=row.plan_override_ai if row else False,
         plan_override_until=row.plan_override_until if row else None,
+        plan_override_permanent=is_permanent_override(row.plan_override_until if row else None),
         plan_override_reason=row.plan_override_reason if row else None,
         billing_enforced=BillingGate.enforced(),
         flags=[FeatureFlagStateRead.model_validate(f, from_attributes=True) for f in flags],
@@ -996,13 +998,17 @@ async def workspace_extend_trial(
 @router.post(
     "/billing/plan-override",
     response_model=WorkspaceBillingRead,
-    summary="Grant a plan for a limited time, whatever Stripe says (re-auth, audited)",
+    summary="Grant a plan for a time or permanently, whatever Stripe says (re-auth, audited)",
 )
 async def workspace_set_plan_override(
     payload: PlanOverride, workspace: BillingWrite, session: DbSession, ctx: PlatformAudit
 ) -> WorkspaceBillingRead:
     await PlatformBillingActions(session, workspace, ctx).set_plan_override(
-        plan=payload.plan, ai=payload.ai, days=payload.days, reason=payload.reason
+        plan=payload.plan,
+        ai=payload.ai,
+        days=payload.days,
+        permanent=payload.permanent,
+        reason=payload.reason,
     )
     return await _billing_read(session, workspace, ctx)
 
