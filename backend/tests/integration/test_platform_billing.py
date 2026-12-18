@@ -122,6 +122,35 @@ async def test_a_permanent_plan_override_never_ends_and_is_audited_as_permanent(
     assert any("pro plan with the AI add-on permanently" in (b or "") for b in bodies)
 
 
+async def test_the_internal_unlimited_plan_is_granted_only_by_an_operator(
+    client: AsyncClient, db_session: AsyncSession, panel: None
+) -> None:
+    """Owner decision 2026-12-18: a listing is counted per variant, so Pro's
+    1,000 ran out at 146 of the owner's products. ``unlimited`` is never
+    sold: it is not listed, and checkout refuses it."""
+    owner = (await client.post("/api/v1/auth/register", json=registration_payload())).json()
+    tenant_id = owner["identity"]["tenant"]["id"]
+    merchant = {"Authorization": f"Bearer {owner['tokens']['accessToken']}"}
+    headers = await sign_in(client, await make_admin(db_session, role="finance"), reauth=True)
+
+    granted = await client.post(
+        f"{P}/workspaces/{tenant_id}/billing/plan-override",
+        json={"plan": "unlimited", "ai": True, "permanent": True, "reason": "owner's workspace"},
+        headers=headers,
+    )
+
+    assert granted.status_code == 200, granted.text
+    status = (await client.get("/api/v1/billing", headers=merchant)).json()
+    assert status["plan"] == "unlimited"
+    assert status["listingLimit"] == 1_000_000
+    assert status["canWrite"] is True and status["canUseAi"] is True
+    assert "unlimited" not in {plan["key"] for plan in status["plans"]}
+    checkout = await client.post(
+        "/api/v1/billing/checkout", json={"plan": "unlimited"}, headers=merchant
+    )
+    assert checkout.status_code == 422
+
+
 @pytest.mark.parametrize(
     "extra",
     [{}, {"days": 30, "permanent": True}, {"days": 400}],

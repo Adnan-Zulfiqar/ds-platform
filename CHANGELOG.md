@@ -10,6 +10,17 @@ production release.
 
 ## [Unreleased]
 
+### Added - internal "unlimited" plan for operator overrides (owner decision 2026-12-18)
+
+- **Why:** a listing is counted per enabled variant. The owner's own
+  workspace, on a permanent Pro override, ran out of Pro's 1,000 listings at
+  146 pet products (about 7 variants each), while the goal is about 1,000
+  products.
+- An operator's plan override may now name `unlimited` (1,000,000 listings),
+  from the admin panel's plan select. It is never sold: it is not in the
+  billing plan list, checkout and plan changes refuse it, and Stripe has no
+  price for it. Paid plans and their limits are unchanged.
+
 ### Fixed - category import: a short AliExpress page cut the owner's page short
 
 - **Symptom (production, 2026-12-18):** page 4 of Pet Products listed 4 products
