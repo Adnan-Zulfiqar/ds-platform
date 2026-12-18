@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import totp
 from app.core.exceptions import ConflictError
 from app.core.platform_permissions import permissions_for
 from app.models.platform_admin import PlatformAdmin, PlatformAdminAudit, PlatformAdminSession
@@ -172,8 +173,13 @@ async def test_suspension_needs_a_recent_reauthentication(
 
 
 async def test_reauthentication_refuses_a_wrong_password_and_a_replayed_code(
-    client: AsyncClient, db_session: AsyncSession, panel: None
+    client: AsyncClient, db_session: AsyncSession, panel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # One 30-second step for the whole test. Without this, a step boundary
+    # between the sign-in and the "replay" made ``code(secret)`` a fresh,
+    # unspent code that the server rightly accepted (CI, 2026-12-18).
+    frozen = totp.current_step()
+    monkeypatch.setattr(totp, "current_step", lambda now=None: frozen)
     secret = await make_admin(db_session)
     headers = await sign_in(client, secret)
     wrong = await client.post(
