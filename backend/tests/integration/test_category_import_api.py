@@ -104,7 +104,11 @@ def shop(monkeypatch: pytest.MonkeyPatch) -> UsdWoo:
 
 
 def paged_catalogue(
-    total: int, *, needs_keyword: bool = False, short_pages: frozenset[int] = frozenset()
+    total: int,
+    *,
+    needs_keyword: bool = False,
+    short_pages: frozenset[int] = frozenset(),
+    shifted_pages: frozenset[int] = frozenset(),
 ) -> Any:
     """A category search that pages the way the live one was measured to
     (2026-12-18): at most 20 products per page whatever ``pageSize`` asks
@@ -119,6 +123,11 @@ def paged_catalogue(
         first = (int(params["pageIndex"]) - 1) * size
         # Live, a full page sometimes answers one short (page 4 gave 19).
         end = min(first + size, total) - (1 if int(params["pageIndex"]) in short_pages else 0)
+        # Live, results shift between requests: a page can start with the
+        # previous page's last product.
+        if int(params["pageIndex"]) in shifted_pages:
+            first -= 1
+            end -= 1
         return {
             "aliexpress_ds_text_search_response": {
                 "code": "00",
@@ -436,6 +445,22 @@ async def test_a_short_aliexpress_page_does_not_end_the_category(
     ids = [item["externalId"] for item in body["items"]]
     assert len(ids) == 25 and len(set(ids)) == 25, "later AliExpress pages fill the page"
     assert body["hasNext"] is True
+
+
+async def test_a_product_repeated_across_aliexpress_pages_is_listed_once(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    """Production 2026-12-18: a page of 25 held one product twice, and
+    starting it failed on the one-row-per-product rule."""
+    _owner, headers, store_id = await workspace(client)
+    supplier.search = paged_catalogue(200, shifted_pages=frozenset({2}))
+
+    response = await client.get(
+        f"{BASE}/products", params={"storeId": store_id, "categoryId": 2}, headers=headers
+    )
+
+    ids = [item["externalId"] for item in response.json()["items"]]
+    assert len(ids) == 25 and len(set(ids)) == 25
 
 
 async def test_a_top_level_category_is_searched_by_its_name_when_aliexpress_asks(

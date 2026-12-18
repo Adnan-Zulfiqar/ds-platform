@@ -10,6 +10,14 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - category import: the same product twice on one page
+
+- **Symptom (production, 2026-12-18):** starting a page failed with "Another
+  record with these values already exists".
+- **Cause:** AliExpress's search results shift between requests, so a page of
+  25 built from two AliExpress pages could hold one product twice, and a batch
+  allows one row per product.
+- **Fix:** a page lists each product once; the next one fills its place.
 ### Added - internal "unlimited" plan for operator overrides (owner decision 2026-12-18)
 
 - **Why:** a listing is counted per enabled variant. The owner's own
