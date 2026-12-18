@@ -103,7 +103,9 @@ def shop(monkeypatch: pytest.MonkeyPatch) -> UsdWoo:
     return fake
 
 
-def paged_catalogue(total: int, *, needs_keyword: bool = False) -> Any:
+def paged_catalogue(
+    total: int, *, needs_keyword: bool = False, short_pages: frozenset[int] = frozenset()
+) -> Any:
     """A category search that pages the way the live one was measured to
     (2026-12-18): at most 20 products per page whatever ``pageSize`` asks
     for, ``pageIndex`` counting those pages. With ``needs_keyword`` a search
@@ -115,6 +117,8 @@ def paged_catalogue(total: int, *, needs_keyword: bool = False) -> Any:
             return {"aliexpress_ds_text_search_response": {"code": "RECOMMEND_ERROR"}}
         size = min(int(params["pageSize"]), 20)
         first = (int(params["pageIndex"]) - 1) * size
+        # Live, a full page sometimes answers one short (page 4 gave 19).
+        end = min(first + size, total) - (1 if int(params["pageIndex"]) in short_pages else 0)
         return {
             "aliexpress_ds_text_search_response": {
                 "code": "00",
@@ -123,7 +127,7 @@ def paged_catalogue(total: int, *, needs_keyword: bool = False) -> Any:
                     "products": {
                         "selection_search_product": [
                             {"itemId": str(1005007000000000 + n), "title": f"Item {n}"}
-                            for n in range(first, min(first + size, total))
+                            for n in range(first, end)
                         ]
                     },
                 },
@@ -131,6 +135,15 @@ def paged_catalogue(total: int, *, needs_keyword: bool = False) -> Any:
         }
 
     return answer
+
+
+def documented_first_page(params: dict[str, str]) -> dict[str, Any]:
+    """The hand-written fixture as page 1, and nothing after it. Answering the
+    same fixture for every page would read as one product repeated, since a
+    short page no longer ends the category (its ``totalCount`` does)."""
+    if params.get("pageIndex", "1") == "1":
+        return SEARCH_PAYLOAD
+    return {"aliexpress_ds_text_search_response": {"code": "00", "data": {"products": {}}}}
 
 
 def catalogue_id(n: int) -> str:
@@ -142,7 +155,7 @@ class Supplier:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, str]] = []
-        self.search: Any = SEARCH_PAYLOAD
+        self.search: Any = documented_first_page
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if "/auth/token" in str(request.url):
@@ -355,7 +368,7 @@ async def test_a_category_page_reads_the_documented_fields(
     assert body["items"][0]["orders"] == 1000
     assert body["items"][0]["alreadyUploaded"] is False
 
-    [sent] = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
+    sent, *_later = [c for c in supplier.calls if c.get("method") == "aliexpress.ds.text.search"]
     assert sent["categoryId"] == "200183144"
     # Without sortBy the gateway answered NGSELECTION_SEARCH_ERROR (Phase 3.7).
     assert sent["sortBy"]
@@ -402,6 +415,27 @@ async def test_consecutive_pages_neither_skip_nor_repeat_a_product(
 
     assert seen == [catalogue_id(n) for n in range(61)]
     assert response.json()["hasNext"] is False
+
+
+async def test_a_short_aliexpress_page_does_not_end_the_category(
+    client: AsyncClient, supplier: Supplier, shop: UsdWoo
+) -> None:
+    """Live 2026-12-18: page 4 of Pet Products answered 19, and the page of
+    25 built on it stopped after 4 products."""
+    _owner, headers, store_id = await workspace(client)
+    supplier.search = paged_catalogue(200, short_pages=frozenset({4}))
+
+    response = await client.get(
+        f"{BASE}/products",
+        params={"storeId": store_id, "categoryId": 2, "page": 4},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    ids = [item["externalId"] for item in body["items"]]
+    assert len(ids) == 25 and len(set(ids)) == 25, "later AliExpress pages fill the page"
+    assert body["hasNext"] is True
 
 
 async def test_a_top_level_category_is_searched_by_its_name_when_aliexpress_asks(

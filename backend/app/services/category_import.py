@@ -272,7 +272,18 @@ class CategoryImportService(BaseService):
             total = result.total_count
             found.extend(result.products[skip:])
             skip = 0
-            if len(result.products) < _SEARCH_PAGE_MAX:
+            # A short page is not the end: live, a full category answered 19
+            # on its page 4 of 5,286 (2026-12-18), and stopping there cut the
+            # owner's page to 4 products. The count says where the end is;
+            # the length only when there is no count, or nothing came back.
+            if not result.products:
+                exhausted = True
+                break
+            if total is not None:
+                if ae_page * _SEARCH_PAGE_MAX >= total:
+                    exhausted = True
+                    break
+            elif len(result.products) < _SEARCH_PAGE_MAX:
                 exhausted = True
                 break
             ae_page += 1

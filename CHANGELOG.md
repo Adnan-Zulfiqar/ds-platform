@@ -10,6 +10,15 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - category import: a short AliExpress page cut the owner's page short
+
+- **Symptom (production, 2026-12-18):** page 4 of Pet Products listed 4 products
+  instead of 25; the other 21 were never offered.
+- **Cause:** AliExpress answered 19 instead of 20 on one page of a 5,286-product
+  category, and a page shorter than 20 was read as the end of the category.
+- **Fix:** the end is taken from the search's `totalCount`; the page length is
+  used only when there is no count, or when a page comes back empty.
+
 ### Fixed - "assume zero shipping" ignored when a shipping rule exists
 
 - **Symptom (production, 2026-12-18):** with the pricing rule's "Treat unknown
