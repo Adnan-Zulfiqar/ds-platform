@@ -397,9 +397,6 @@ class CategoryImportService(BaseService):
                 "This WooCommerce store is not connected. Reconnect it in "
                 "Settings > Integrations, then try again."
             )
-        # One row per product per batch: a client that sends a product twice
-        # gets it once rather than a conflict.
-        choices = list({choice.external_id: choice for choice in reversed(choices)}.values())[::-1]
         existing = await self.products.existing_external_ids(
             source=ProductSource.ALIEXPRESS,
             external_ids=[choice.external_id for choice in choices],

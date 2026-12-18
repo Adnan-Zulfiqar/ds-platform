@@ -17,8 +17,7 @@ production release.
 - **Cause:** AliExpress's search results shift between requests, so a page of
   25 built from two AliExpress pages could hold one product twice, and a batch
   allows one row per product.
-- **Fix:** a page lists each product once (the next one fills its place), and
-  a batch started with a product twice records it once.
+- **Fix:** a page lists each product once; the next one fills its place.
 
 ### Fixed - category import: a short AliExpress page cut the owner's page short
 

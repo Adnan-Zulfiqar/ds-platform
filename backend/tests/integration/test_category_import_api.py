@@ -463,16 +463,6 @@ async def test_a_product_repeated_across_aliexpress_pages_is_listed_once(
     assert len(ids) == 25 and len(set(ids)) == 25
 
 
-async def test_a_batch_with_a_product_twice_starts_with_it_once(
-    client: AsyncClient, supplier: Supplier, shop: UsdWoo
-) -> None:
-    _owner, headers, store_id = await workspace(client)
-
-    started = await start(client, headers, store_id, ONE_VARIANT, ONE_VARIANT)
-
-    assert [i["externalId"] for i in started["items"]] == [ONE_VARIANT]
-
-
 async def test_a_top_level_category_is_searched_by_its_name_when_aliexpress_asks(
     client: AsyncClient, supplier: Supplier, shop: UsdWoo
 ) -> None:
