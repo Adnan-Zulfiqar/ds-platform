@@ -153,6 +153,68 @@ def fetchable_image_url(url: str) -> str:
     return url
 
 
+#: Variations written per batch request. WooCommerce accepts 100, but each
+#: new image in the request is downloaded by WordPress before it answers;
+#: see ``_write_variations``.
+_WRITE_CHUNK = 20
+
+_Operation = tuple[str, dict[str, Any]]
+
+
+def _media_id(image: object) -> int | None:
+    if isinstance(image, dict):
+        media_id = image.get("id")
+        if isinstance(media_id, int) and media_id > 0:
+            return media_id
+    return None
+
+
+def _uploaded_images(sent: list[str], remote: object) -> dict[str, int]:
+    """Image address -> media id for the images a new product was created
+    with. WooCommerce answers ``images`` in the order sent, under its own
+    addresses, so the match is by position, and only when the counts agree."""
+    images = remote.get("images") if isinstance(remote, dict) else None
+    if not isinstance(images, list) or len(images) != len(sent):
+        return {}
+    found: dict[str, int] = {}
+    for src, image in zip(sent, images, strict=True):
+        media_id = _media_id(image)
+        if media_id is not None:
+            found.setdefault(src, media_id)
+    return found
+
+
+def _next_chunk(
+    pending: list[_Operation], known: dict[str, int]
+) -> tuple[list[_Operation], list[_Operation]]:
+    """The next batch request, and what is left for later ones.
+
+    An image already in the store is sent by media id, so WordPress does not
+    download it again. An image not yet in the store is sent once per
+    request; a second variation with it waits for a later request, by which
+    time the first has given it a media id. The first operation always fits,
+    so every call makes progress.
+    """
+    chunk: list[_Operation] = []
+    later: list[_Operation] = []
+    fetching: set[str] = set()
+    for kind, item in pending:
+        if len(chunk) >= _WRITE_CHUNK:
+            later.append((kind, item))
+            continue
+        src = item.get("image", {}).get("src") if kind == "create" else None
+        if isinstance(src, str):
+            if src in known:
+                item = {**item, "image": {"id": known[src]}}
+            elif src in fetching:
+                later.append((kind, item))
+                continue
+            else:
+                fetching.add(src)
+        chunk.append((kind, item))
+    return chunk, later
+
+
 @dataclass(frozen=True, slots=True)
 class WooCommercePublishResult:
     listing: StoreListing
@@ -235,13 +297,14 @@ class WooCommercePublishService:
             body["stock_quantity"] = terms.quantity
 
         sent_status: str | None = "draft" if as_draft else _LIVE_STATUS
+        known_images: dict[str, int] = {}
         if remote_id is None:
             # A variable product is not shown until it has variations.
             body["status"] = "draft" if variable is not None else sent_status
-            body["images"] = [
-                {"src": fetchable_image_url(url)} for url in image_urls(product)[:MAX_IMAGES]
-            ]
+            sent_images = [fetchable_image_url(url) for url in image_urls(product)[:MAX_IMAGES]]
+            body["images"] = [{"src": src} for src in sent_images]
             remote = await client.post("/products", body)
+            known_images = _uploaded_images(sent_images, remote)
         else:
             if as_draft:
                 sent_status = None  # leave the status the merchant set in WordPress
@@ -254,7 +317,9 @@ class WooCommercePublishService:
 
         variant_map: dict[str, str] = {}
         if variable is not None:
-            variant_map = await self._write_variations(client, external_id, variable)
+            variant_map = await self._write_variations(
+                client, external_id, variable, known_images=known_images
+            )
             if remote_id is None and not as_draft:
                 remote = await client.put(f"/products/{external_id}", {"status": _LIVE_STATUS})
                 if not isinstance(remote, dict):
@@ -320,13 +385,27 @@ class WooCommercePublishService:
         )
 
     async def _write_variations(
-        self, client: WooCommerceClient, parent_id: str, terms: VariableTerms
+        self,
+        client: WooCommerceClient,
+        parent_id: str,
+        terms: VariableTerms,
+        *,
+        known_images: dict[str, int],
     ) -> dict[str, str]:
         """Bring the store's variations in line with the draft's variants.
 
         Returns variant id -> variation id for the variants now on sale.
         Raises when the store refuses any one of them: a listing must not
         be recorded as published with a variation missing.
+
+        WordPress downloads every image ``src`` it is sent, inside the
+        request, and AliExpress variants share a handful of images (one per
+        colour). Production, 2026-12-18: 60 variations sent in one batch
+        took minutes, the request timed out while WordPress carried on, and
+        the retry created 7 variations twice. So each image is downloaded
+        once (``known_images`` maps an image address to the media id it
+        already has, from the parent or an earlier chunk), and variations
+        go in chunks of ``_WRITE_CHUNK``.
         """
         remote_by_sku: dict[str, dict[str, Any]] = {}
         page = 1
@@ -376,9 +455,10 @@ class WooCommercePublishService:
                 update.append({"id": row["id"], "status": _VARIATION_OFF})
 
         sku_to_variant = {v.sku: str(v.variant.id) for v in terms.variations}
-        operations = [("create", item) for item in create] + [("update", item) for item in update]
-        for start in range(0, len(operations), BATCH_LIMIT):
-            chunk = operations[start : start + BATCH_LIMIT]
+        known = dict(known_images)
+        pending = [("create", item) for item in create] + [("update", item) for item in update]
+        while pending:
+            chunk, pending = _next_chunk(pending, known)
             payload: dict[str, Any] = {}
             for kind, item in chunk:
                 payload.setdefault(kind, []).append(item)
@@ -394,7 +474,9 @@ class WooCommercePublishService:
                 )
             # Answers come back in the order sent; the SKU is checked when
             # the store echoes it, and a mismatch is refused, not guessed.
-            for sent_sku, row in zip(sent, made, strict=True):
+            sent_items = [item for kind, item in chunk if kind == "create"]
+            for sent_item, row in zip(sent_items, made, strict=True):
+                sent_sku = sent_item["sku"]
                 if not isinstance(row, dict) or not row.get("id"):
                     raise WooCommerceRejectedError(
                         "WooCommerce did not confirm every variation it was sent."
@@ -404,6 +486,10 @@ class WooCommercePublishService:
                         "WooCommerce answered with a different variation than was sent."
                     )
                 variant_map[sku_to_variant[sent_sku]] = str(row["id"])
+                src = sent_item.get("image", {}).get("src")
+                media_id = _media_id(row.get("image"))
+                if src and media_id is not None:
+                    known[src] = media_id
         return variant_map
 
     async def _find_remote(
