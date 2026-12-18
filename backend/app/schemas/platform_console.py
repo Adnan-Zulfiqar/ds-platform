@@ -440,7 +440,8 @@ class TrialExtension(WorkspaceChangeReason):
 
 
 class PlanOverride(WorkspaceChangeReason):
-    plan: Literal["starter", "growth", "pro"]
+    #: ``unlimited`` is internal: never sold, granted only here.
+    plan: Literal["starter", "growth", "pro", "unlimited"]
     ai: bool = False
     #: Required unless ``permanent``; the two are exclusive, so a missing
     #: ``days`` can never be read as "forever" by accident.

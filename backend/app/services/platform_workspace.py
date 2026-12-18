@@ -85,7 +85,7 @@ from app.repositories.user import UserRepository
 from app.schemas.common import ListQueryParams, SortDirection
 from app.services.automation_service import AutomationRunFailed, AutomationService
 from app.services.base import BaseService
-from app.services.billing import PLANS, BillingService
+from app.services.billing import OVERRIDE_PLANS, BillingService
 from app.services.feature_flags import KNOWN_FLAGS
 from app.services.inventory_sync import InventorySyncService
 from app.services.order_sync import OrderSyncService
@@ -908,7 +908,7 @@ class PlatformBillingActions(PlatformWorkspaceActions):
     async def set_plan_override(
         self, *, plan: str, ai: bool, days: int | None, reason: str, permanent: bool = False
     ) -> TenantSubscription:
-        if plan not in PLANS:
+        if plan not in OVERRIDE_PLANS:
             raise ValidationError(f"Unknown plan: {plan}.")
         if permanent == (days is not None):
             raise ValidationError("Give a number of days or make the override permanent.")
