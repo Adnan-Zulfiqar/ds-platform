@@ -22,6 +22,22 @@ production release.
   shipping rule found no priced quote, the refusal is dropped and the draft is
   priced with `shipping_assumed_zero` recorded. The shipping rule is still
   recorded as governing. Without the opt-in, behaviour is unchanged.
+### Fixed - WooCommerce publish timing out and duplicating variations
+
+- **Symptom (production, 2026-12-18):** a 60-variant product failed with
+  "The WooCommerce store could not be reached". The store had in fact
+  finished the work, and the retry then failed with "Invalid or duplicated
+  SKU", leaving 7 variations on the store twice.
+- **Cause:** WordPress downloads every image `src` inside the write before it
+  answers. One batch of 60 variations, each with its own copy of a colour
+  image, took longer than the client's 15 s timeout, and the retry raced the
+  store's still-running request.
+- **Fix:** store writes (POST/PUT) wait up to 180 s; reads keep 15 s. Each
+  image is downloaded once per publish: an image the store already has (from
+  the parent product or an earlier batch) is sent by media id. Variations go
+  20 per batch request instead of 100.
+- **Not fixed by this:** a product already duplicated by the old code keeps
+  its extra variations until they are removed in WordPress.
 
 ### Fixed - WooCommerce publish failing on AliExpress images
 

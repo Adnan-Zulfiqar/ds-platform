@@ -46,6 +46,19 @@ class FakeWoo:
         self.next_variation_id = 9000
         #: A variation SKU the store refuses inside an otherwise good batch.
         self.refuse_variation_sku: str | None = None
+        #: Every image ``src`` the store had to download, in order. WordPress
+        #: fetches each one inside the write; an image sent by media ``id``
+        #: is not downloaded again.
+        self.downloads: list[str] = []
+        self.next_media_id = 500
+
+    def _media(self, image: Any) -> Any:
+        """The image as the store answers it: with the media id it has."""
+        if not isinstance(image, dict) or "src" not in image:
+            return image
+        self.downloads.append(image["src"])
+        self.next_media_id += 1
+        return {**image, "id": self.next_media_id}
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/wp-json/wc/v3")
@@ -70,7 +83,8 @@ class FakeWoo:
             }
             self.products[self.next_id] = product
             self.next_id += 1
-            return httpx.Response(201, json=product)
+            images = [self._media(image) for image in body.get("images") or []]
+            return httpx.Response(201, json={**product, "images": images})
         if "/variations" in path:
             return self._variations(request, path)
         if path.startswith("/products/"):
@@ -127,7 +141,10 @@ class FakeWoo:
                 variation = {**item, "id": self.next_variation_id}
                 kept[self.next_variation_id] = variation
                 self.next_variation_id += 1
-                answer["create"].append(variation)
+                answered = dict(variation)
+                if "image" in item:
+                    answered["image"] = self._media(item["image"])
+                answer["create"].append(answered)
             for item in body.get("update") or []:
                 if item.get("id") not in kept:
                     answer["update"].append(
