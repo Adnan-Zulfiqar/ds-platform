@@ -12,16 +12,22 @@ owner or admin can upload.
 
 ## Read this first: what is not verified
 
-- **The category listing has never been seen working.** It uses
-  `aliexpress.ds.text.search`. Phase 3.7 established only that the method
-  answers `rsp_code 00` when `sortBy` is sent, and `NGSELECTION_SEARCH_ERROR`
-  when it is not; the answer's body was not kept. The owner's AliExpress
-  token was dead while this was built, so no call was made. The request
-  parameters and the response fields in the parser come from AliExpress's
-  published description of the method, and the test fixture
-  (`backend/tests/fixtures/aliexpress/text_search_documented.json`) is
-  hand-written from it. The parser may need changing the first time a real
-  answer arrives.
+- **The category listing was first run live on 2026-12-18** (production,
+  owner's workspace, `aliexpress.ds.text.search`, GB / GBP). The parser read
+  the real answers correctly. Two things were measured and fixed:
+  - A **top-level category alone is refused** with `RECOMMEND_ERROR`
+    (Pet Products, 100006664). The same category with its own name as
+    `keyWord` answered 5,286 products, paged to at least page 40. A
+    `RECOMMEND_ERROR` is now retried once with the category's name as the
+    keyword, which is kept for the following pages. A keyword search
+    matches titles, so it may miss products in the category whose title
+    does not contain the name.
+  - **AliExpress returns at most 20 per page** whatever `pageSize` asks for
+    (21, 24 and 25 gave 20; 50 was refused), and `pageIndex` counts its own
+    pages. A page of 25 is now cut from the one or two AliExpress pages that
+    cover it; consecutive pages neither skip nor repeat a product.
+  The test fixture (`backend/tests/fixtures/aliexpress/text_search_documented.json`)
+  is still hand-written; the paging tests use a fake that pages as measured.
 - **No real WooCommerce store was used.** The tests use an in-memory fake.
 - **`aliexpress.ds.category.get` and the feed methods** were verified live in
   earlier phases and their fixtures are captures.

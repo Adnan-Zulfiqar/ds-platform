@@ -10,6 +10,20 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - category import: top-level categories and pages of 25
+
+First live run of the category import (production, 2026-12-18, Pet Products):
+
+- **Top-level category refused:** AliExpress answered `RECOMMEND_ERROR` for a
+  category searched alone, so the page reported "search unavailable". Such a
+  refusal is now retried once with the category's own name as the keyword
+  (5,286 pet products answered); the keyword is kept for later pages.
+- **20 shown instead of 25:** AliExpress returns at most 20 per page whatever
+  `pageSize` asks for. A page of 25 is now assembled from the AliExpress pages
+  that cover it, with no product skipped or repeated between pages.
+- Details and the remaining limit (a keyword search matches titles):
+  `docs/CATEGORY_BATCH_IMPORT.md`.
+
 ### Fixed - WooCommerce publish failing on AliExpress images
 
 - **Symptom (production, 2026-12-18):** publishing to a WooCommerce store failed
