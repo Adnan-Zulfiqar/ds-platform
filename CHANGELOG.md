@@ -10,6 +10,16 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - category import: the same product twice on one page
+
+- **Symptom (production, 2026-12-18):** starting a page failed with "Another
+  record with these values already exists".
+- **Cause:** AliExpress's search results shift between requests, so a page of
+  25 built from two AliExpress pages could hold one product twice, and a batch
+  allows one row per product.
+- **Fix:** a page lists each product once (the next one fills its place), and
+  a batch started with a product twice records it once.
+
 ### Fixed - category import: a short AliExpress page cut the owner's page short
 
 - **Symptom (production, 2026-12-18):** page 4 of Pet Products listed 4 products

@@ -259,6 +259,7 @@ class CategoryImportService(BaseService):
         skip = first - (ae_page - 1) * _SEARCH_PAGE_MAX
         keyword: str | None = None
         found: list[SearchProduct] = []
+        seen: set[str] = set()
         total: int | None = None
         exhausted = False
         while len(found) < size:
@@ -270,7 +271,15 @@ class CategoryImportService(BaseService):
                 currency=currency,
             )
             total = result.total_count
-            found.extend(result.products[skip:])
+            # AliExpress's pages shift between requests (the count moved
+            # between 5,286 and 5,291 live), so the last product of one page
+            # can come back first on the next. Once is enough: a page with the
+            # same product twice could not be started (one row per product
+            # per batch), production 2026-12-18.
+            for listed in result.products[skip:]:
+                if listed.external_id not in seen:
+                    seen.add(listed.external_id)
+                    found.append(listed)
             skip = 0
             # A short page is not the end: live, a full category answered 19
             # on its page 4 of 5,286 (2026-12-18), and stopping there cut the
@@ -388,6 +397,9 @@ class CategoryImportService(BaseService):
                 "This WooCommerce store is not connected. Reconnect it in "
                 "Settings > Integrations, then try again."
             )
+        # One row per product per batch: a client that sends a product twice
+        # gets it once rather than a conflict.
+        choices = list({choice.external_id: choice for choice in reversed(choices)}.values())[::-1]
         existing = await self.products.existing_external_ids(
             source=ProductSource.ALIEXPRESS,
             external_ids=[choice.external_id for choice in choices],
