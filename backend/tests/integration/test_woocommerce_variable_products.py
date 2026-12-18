@@ -497,6 +497,51 @@ async def test_a_variation_the_store_refuses_fails_the_publish_and_a_retry_recov
     assert len(shop.variations[parent["id"]]) == 3
 
 
+async def test_each_image_is_downloaded_once_and_variations_go_in_small_batches(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    """Production, 2026-12-18: 60 variations in one batch, each with an
+    image WordPress had to download, outlived the request timeout and the
+    retry duplicated variations. AliExpress variants share one image per
+    colour, so each image is downloaded once and then sent by media id."""
+    owner, store_id = await connected(client)
+    specs = tuple(
+        (f"Color: {colour} / Size: {size}", "10.00", 3)
+        for colour in ("Red", "Blue", "Green")
+        for size in ("XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL", "5XL")
+    )
+    product_id, variants = await variable_draft(db_session, owner, specs)
+    colour_image = {
+        "Red": "https://cdn.example/mug.jpg",  # also the parent's image
+        "Blue": "https://cdn.example/blue.jpg",
+        "Green": "https://cdn.example/green.jpg",
+    }
+    for variant in variants:
+        variant.image_url = colour_image[variant.label.split(" / ")[0].removeprefix("Color: ")]
+    await db_session.flush()
+
+    response = await publish(client, owner, product_id, store_id)
+
+    assert response.status_code == 200, response.text
+    assert sorted(shop.downloads) == sorted(colour_image.values()), "one download per image"
+    batches = [
+        w
+        for (method, path), w in zip(
+            [c for c in shop.calls if c[0] in ("POST", "PUT")], shop.writes, strict=True
+        )
+        if path.endswith("/variations/batch")
+    ]
+    assert all(len(b.get("create") or []) <= 20 for b in batches)
+    [parent] = shop.products.values()
+    remote = by_sku(shop, parent["id"])
+    assert len(remote) == len(variants) == 27
+    assert all("image" in v for v in remote.values()), "every variation has its picture"
+    red = [v for v in variants if v.label.startswith("Color: Red")]
+    assert all("id" in remote[f"dpv-{v.id}"]["image"] for v in red), "reused from the parent"
+
+
 # -- Simple products, and moving between the two --------------------------------
 
 

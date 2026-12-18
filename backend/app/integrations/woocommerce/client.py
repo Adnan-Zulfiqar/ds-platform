@@ -26,6 +26,11 @@ from app.core.exceptions import AppError
 
 API_PREFIX: Final = "/wp-json/wc/v3"
 TIMEOUT: Final = httpx.Timeout(15.0, connect=5.0)
+#: Writes wait longer. WordPress downloads every new image inside a product or
+#: variation write before it answers; on production (2026-12-18) one such
+#: request outlived 15 s, the store finished the write anyway, and the retry
+#: that followed duplicated variations. Reads stay short.
+WRITE_TIMEOUT: Final = httpx.Timeout(180.0, connect=5.0)
 #: A settings or product response is a few KiB; this bounds a hostile site.
 MAX_BODY: Final = 2_097_152
 _REDIRECTS: Final = frozenset({301, 302, 303, 307, 308})
@@ -132,7 +137,7 @@ class WooCommerceClient:
             raise WooCommerceUrlRejectedError() from None
 
         kwargs: dict[str, Any] = {
-            "timeout": TIMEOUT,
+            "timeout": TIMEOUT if method == "GET" else WRITE_TIMEOUT,
             "follow_redirects": False,
             "trust_env": False,
             "verify": True,
