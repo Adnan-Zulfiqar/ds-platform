@@ -72,6 +72,17 @@ PLANS: Final[dict[str, Plan]] = {
     "growth": Plan("growth", "Growth", 30, 450, 12),
     "pro": Plan("pro", "Pro", 70, 1000, 17),
 }
+#: Never sold, never offered at checkout or on the pricing page: only an
+#: operator's plan override grants it. Owner decision 2026-12-18: the owner's
+#: own workspace lists ~1,000 products, and a listing is counted per variant,
+#: so Pro's 1,000 ran out at 146 products. A finite number rather than a
+#: special case keeps every limit check the same code path.
+UNLIMITED_LISTINGS: Final = 1_000_000
+INTERNAL_PLANS: Final[dict[str, Plan]] = {
+    "unlimited": Plan("unlimited", "Unlimited (internal)", 0, UNLIMITED_LISTINGS, 0),
+}
+#: What an operator's override may name.
+OVERRIDE_PLANS: Final[dict[str, Plan]] = {**PLANS, **INTERNAL_PLANS}
 #: What the free trial allows: Growth's listings, no AI. AI calls cost real
 #: money per request; the add-on is how they are paid for.
 TRIAL_LISTING_LIMIT: Final = 450
@@ -129,14 +140,14 @@ class BillingService(BaseService):
         # An operator's override (D-019) decides while it lasts, whatever
         # Stripe says: it exists to grant or correct access by hand.
         overridden = (
-            row.plan_override in PLANS
+            row.plan_override in OVERRIDE_PLANS
             and row.plan_override_until is not None
             and row.plan_override_until > now
         )
         paid = overridden or (row.status in _PAID and row.plan in PLANS)
         on_trial = not paid and row.trial_ends_at > now
         if overridden:
-            plan = PLANS[str(row.plan_override)]
+            plan = OVERRIDE_PLANS[str(row.plan_override)]
             limit, ai = plan.listing_limit, row.plan_override_ai
         elif paid:
             plan = PLANS[str(row.plan)]
@@ -354,8 +365,11 @@ async def handle_stripe_event(session: AsyncSession, event: dict[str, Any]) -> N
 
 
 __all__ = [
+    "INTERNAL_PLANS",
+    "OVERRIDE_PLANS",
     "PLANS",
     "TRIAL_LISTING_LIMIT",
+    "UNLIMITED_LISTINGS",
     "BillingService",
     "Entitlement",
     "Plan",

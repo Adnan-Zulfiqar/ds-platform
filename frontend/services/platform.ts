@@ -915,7 +915,7 @@ export type BillingChange =
   | { kind: "trial"; days: number }
   | {
       kind: "plan-override";
-      plan: "starter" | "growth" | "pro";
+      plan: "starter" | "growth" | "pro" | "unlimited";
       ai: boolean;
       /** `null` with `permanent`: the server refuses both or neither. */
       days: number | null;

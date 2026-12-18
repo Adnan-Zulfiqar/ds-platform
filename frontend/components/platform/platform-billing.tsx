@@ -40,7 +40,9 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
   const billing = useWorkspaceBilling(tenantId);
   const change = useWorkspaceBillingChange(tenantId);
   const [days, setDays] = useState(14);
-  const [plan, setPlan] = useState<"starter" | "growth" | "pro">("growth");
+  const [plan, setPlan] = useState<"starter" | "growth" | "pro" | "unlimited">(
+    "growth",
+  );
   const [ai, setAi] = useState(false);
   // "permanent" or a number of days, as the select's own value.
   const [overrideDays, setOverrideDays] = useState<string>("30");
@@ -175,12 +177,18 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
                     className="h-9 w-full rounded-md border bg-background px-2 text-sm"
                     value={plan}
                     onChange={(e) =>
-                      setPlan(e.target.value as "starter" | "growth" | "pro")
+                      setPlan(
+                        e.target.value as
+                          "starter" | "growth" | "pro" | "unlimited",
+                      )
                     }
                   >
                     <option value="starter">starter</option>
                     <option value="growth">growth</option>
                     <option value="pro">pro</option>
+                    <option value="unlimited">
+                      unlimited (internal, never sold)
+                    </option>
                   </select>
                 </div>
                 <div className="space-y-1">
