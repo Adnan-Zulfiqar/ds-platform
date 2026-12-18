@@ -10,6 +10,22 @@ production release.
 
 ## [Unreleased]
 
+### Added - permanent plan override in the admin panel
+
+- **Why:** the owner's own workspace (and any complimentary one) should keep
+  full access without buying a plan, also on a future server. A timed override
+  was capped at 365 days.
+- `POST /api/v1/platform/workspaces/{id}/billing/plan-override` accepts
+  `permanent: true` instead of `days`; exactly one of the two is required, so a
+  missing `days` is never read as "forever". Same re-authentication, reason,
+  audit (`after.permanent`) and workspace notification as before.
+- Stored as `plan_override_until = 9999-12-31`, not NULL: NULL already means
+  "no override", so the entitlement check is unchanged. No migration.
+- Admin panel: the Days select has a "Permanent" choice; the Override fact
+  reads "pro + AI permanently". Billing reads carry `planOverridePermanent`.
+- **Limit:** Pro is still the largest plan (1,000 listings); permanent does not
+  raise that.
+
 ### Added - WooCommerce variable products (2026-12-17, owner decision)
 
 A draft with several enabled variants now publishes to WooCommerce as a

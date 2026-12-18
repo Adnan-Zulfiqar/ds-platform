@@ -32,6 +32,7 @@ const BILLING = {
   planOverride: null,
   planOverrideAi: false,
   planOverrideUntil: null,
+  planOverridePermanent: false,
   planOverrideReason: null,
   billingEnforced: true,
   flags: [
@@ -97,5 +98,49 @@ test("an operator extends a trial and switches a feature off", async ({
   ).toEqual({
     enabled: false,
     reason: "credit abuse",
+  });
+});
+
+test("an operator grants a permanent plan override", async ({ page }) => {
+  const PERMANENT = {
+    ...BILLING,
+    plan: "pro",
+    paid: true,
+    canUseAi: true,
+    planOverride: "pro",
+    planOverrideAi: true,
+    planOverrideUntil: "9999-12-31T23:59:59Z",
+    planOverridePermanent: true,
+    planOverrideReason: "operator's own workspace",
+  };
+  const log = await mockPlatform(page, {
+    reauthPaths: [`${W}/billing/plan-override`],
+    handlers: {
+      [`GET ${W}/billing`]: () => BILLING,
+      [`POST ${W}/billing/plan-override`]: () => PERMANENT,
+    },
+  });
+  await signIn(page);
+  await goTo(page, "Workspaces");
+  await page.getByRole("link", { name: /Acme Trading/ }).click();
+  await page.getByRole("button", { name: "Billing", exact: true }).click();
+
+  const billing = page.getByTestId("platform-workspace-billing");
+  await billing.getByLabel("Plan", { exact: true }).selectOption("pro");
+  await billing.getByLabel("Days", { exact: true }).selectOption("permanent");
+  await billing.getByLabel("AI add-on").check();
+  await billing
+    .getByLabel("Reason for Apply override")
+    .fill("operator's own workspace");
+  await billing.getByRole("button", { name: "Apply override" }).click();
+  await confirmReauth(page);
+  await expect(billing).toContainText("pro + AI permanently");
+  expect(
+    log.filter((e) => e.path === `${W}/billing/plan-override`).pop()?.body,
+  ).toEqual({
+    plan: "pro",
+    ai: true,
+    permanent: true,
+    reason: "operator's own workspace",
   });
 });

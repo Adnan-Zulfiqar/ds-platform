@@ -888,6 +888,7 @@ export interface WorkspaceBilling {
   planOverride: string | null;
   planOverrideAi: boolean;
   planOverrideUntil: string | null;
+  planOverridePermanent: boolean;
   planOverrideReason: string | null;
   billingEnforced: boolean;
   flags: FlagState[];
@@ -916,7 +917,9 @@ export type BillingChange =
       kind: "plan-override";
       plan: "starter" | "growth" | "pro";
       ai: boolean;
-      days: number;
+      /** `null` with `permanent`: the server refuses both or neither. */
+      days: number | null;
+      permanent: boolean;
     }
   | { kind: "clear-override" }
   | { kind: "flag"; key: string; enabled: boolean | null };
@@ -934,7 +937,14 @@ export function useWorkspaceBillingChange(tenantId: string) {
           : change.kind === "plan-override"
             ? [
                 `${base}/billing/plan-override`,
-                { plan: change.plan, ai: change.ai, days: change.days, reason },
+                {
+                  plan: change.plan,
+                  ai: change.ai,
+                  ...(change.permanent
+                    ? { permanent: true }
+                    : { days: change.days }),
+                  reason,
+                },
               ]
             : change.kind === "clear-override"
               ? [`${base}/billing/plan-override/clear`, { reason }]

@@ -42,7 +42,8 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
   const [days, setDays] = useState(14);
   const [plan, setPlan] = useState<"starter" | "growth" | "pro">("growth");
   const [ai, setAi] = useState(false);
-  const [overrideDays, setOverrideDays] = useState(30);
+  // "permanent" or a number of days, as the select's own value.
+  const [overrideDays, setOverrideDays] = useState<string>("30");
 
   if (!can("billing.read")) {
     return (
@@ -94,7 +95,7 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
               [
                 "Override",
                 b.planOverride
-                  ? `${b.planOverride}${b.planOverrideAi ? " + AI" : ""} until ${formatDateTime(b.planOverrideUntil)}`
+                  ? `${b.planOverride}${b.planOverrideAi ? " + AI" : ""} ${b.planOverridePermanent ? "permanently" : `until ${formatDateTime(b.planOverrideUntil)}`}`
                   : "none",
               ],
             ]}
@@ -160,8 +161,9 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
             <CardHeader>
               <CardTitle className="text-base">Plan override</CardTitle>
               <CardDescription>
-                Grants a plan for a limited time, whatever Stripe says. Always
-                ends on its own.
+                Grants a plan whatever Stripe says, for a number of days or
+                permanently. A timed override ends on its own; a permanent one
+                lasts until it is removed.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-2">
@@ -187,13 +189,14 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
                     id="override-days"
                     className="h-9 w-full rounded-md border bg-background px-2 text-sm"
                     value={overrideDays}
-                    onChange={(e) => setOverrideDays(Number(e.target.value))}
+                    onChange={(e) => setOverrideDays(e.target.value)}
                   >
                     {[7, 30, 90, 180, 365].map((d) => (
-                      <option key={d} value={d}>
+                      <option key={d} value={String(d)}>
                         {d}
                       </option>
                     ))}
+                    <option value="permanent">Permanent</option>
                   </select>
                 </div>
                 <label className="flex items-end gap-2 pb-2 text-sm">
@@ -214,7 +217,11 @@ export function BillingTab({ tenantId }: { tenantId: string }) {
                       kind: "plan-override",
                       plan,
                       ai,
-                      days: overrideDays,
+                      days:
+                        overrideDays === "permanent"
+                          ? null
+                          : Number(overrideDays),
+                      permanent: overrideDays === "permanent",
                     },
                   })
                 }

@@ -95,6 +95,52 @@ async def test_a_plan_override_decides_the_merchants_entitlement_until_cleared(
     assert len(await audit(db_session, "workspace_plan_override_cleared")) == 1
 
 
+async def test_a_permanent_plan_override_never_ends_and_is_audited_as_permanent(
+    client: AsyncClient, db_session: AsyncSession, panel: None
+) -> None:
+    owner = (await client.post("/api/v1/auth/register", json=registration_payload())).json()
+    tenant_id = owner["identity"]["tenant"]["id"]
+    merchant = {"Authorization": f"Bearer {owner['tokens']['accessToken']}"}
+    headers = await sign_in(client, await make_admin(db_session, role="finance"), reauth=True)
+
+    granted = await client.post(
+        f"{P}/workspaces/{tenant_id}/billing/plan-override",
+        json={"plan": "pro", "ai": True, "permanent": True, "reason": "operator's own workspace"},
+        headers=headers,
+    )
+    assert granted.status_code == 200, granted.text
+    body = granted.json()
+    assert body["planOverridePermanent"] is True
+    assert datetime.fromisoformat(body["planOverrideUntil"]).year == 9999
+    assert body["plan"] == "pro" and body["canUseAi"] is True
+    assert (await client.get("/api/v1/billing", headers=merchant)).json()["plan"] == "pro"
+
+    [row] = await audit(db_session, "workspace_plan_override_set")
+    assert row.detail["after"]["permanent"] is True
+    set_tenant_id(uuid.UUID(tenant_id))
+    bodies = [n.body for n in await db_session.scalars(sa.select(Notification))]
+    assert any("pro plan with the AI add-on permanently" in (b or "") for b in bodies)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"days": 30, "permanent": True}, {"days": 400}],
+    ids=["neither-days-nor-permanent", "both", "over-a-year"],
+)
+async def test_a_plan_override_needs_days_or_permanent_but_not_both(
+    client: AsyncClient, db_session: AsyncSession, panel: None, extra: dict[str, object]
+) -> None:
+    tenant_id, _ = await workspace(client)
+    headers = await sign_in(client, await make_admin(db_session, role="finance"), reauth=True)
+    refused = await client.post(
+        f"{P}/workspaces/{tenant_id}/billing/plan-override",
+        json={"plan": "pro", "ai": False, "reason": "check", **extra},
+        headers=headers,
+    )
+    assert refused.status_code == 422, refused.text
+    assert await audit(db_session, "workspace_plan_override_set") == []
+
+
 async def test_a_switched_off_feature_is_refused_where_it_starts(
     client: AsyncClient, db_session: AsyncSession, panel: None
 ) -> None:

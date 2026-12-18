@@ -375,7 +375,7 @@ exception to "every workspace change needs a support session".
 |---|---|---|---|
 | View | `GET …/billing` (`billing.read`) | Entitlement as the merchant's own billing page computes it, the override, the switches, and whether Stripe enforcement is on | `workspace_viewed` |
 | Extend the trial | `POST …/billing/trial {days 1–90}` | From today or the current end, whichever is later; the workspace is notified | `workspace_trial_extended` (before/after) |
-| Plan override | `POST …/billing/plan-override {plan, ai, days 1–365}` | While it lasts, `BillingService.entitlement()` uses it **whatever Stripe says**; it always ends on its own; the workspace is notified | `workspace_plan_override_set` (before/after) |
+| Plan override | `POST …/billing/plan-override {plan, ai, days 1–365}` or `{plan, ai, permanent: true}` (exactly one of the two) | While it lasts, `BillingService.entitlement()` uses it **whatever Stripe says**; a timed override ends on its own, a permanent one (stored as end date 9999-12-31, owner request 2026-12-18, for the operator's own and other complimentary workspaces) lasts until removed; the workspace is notified | `workspace_plan_override_set` (before/after, `after.permanent`) |
 | Remove override | `POST …/billing/plan-override/clear` | Stripe decides again | `workspace_plan_override_cleared` |
 | Feature switch | `POST …/feature-flags/{key} {enabled: true\|false\|null}` | `null` removes the override | `workspace_feature_flag_set` (before/after) |
 | Platform default | `POST /platform/feature-flags/{key}` (`settings.manage`: super admin only) | Applies to every workspace without an override | `feature_flag_default_set` |
