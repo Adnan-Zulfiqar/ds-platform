@@ -145,3 +145,24 @@ test("a member sees the sync switches but cannot change them", async ({ page }) 
   await expect(sync.getByLabel("Keep prices updated")).toBeDisabled();
   await expect(sync.getByLabel("Keep stock updated")).toBeDisabled();
 });
+
+test("the page does not scroll past the app shell into blank space", async ({ page }) => {
+  // Only `main` may scroll. The card's screen-reader-only legend is absolutely
+  // positioned, so unless `main` is its containing block it escapes the scroll
+  // area and stretches the document below the shell.
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await mockChannelsApi(page, channelsWorld());
+  await page.route("**/api/v1/integrations/woocommerce/stores", (route) => json(route, [STORE]));
+  await page.goto("/settings/integrations");
+  await expect(page.getByTestId("woocommerce-sync")).toBeAttached();
+
+  const size = await page.evaluate(() => {
+    const main = document.getElementById("main-content")!;
+    return {
+      documentOverflow: document.documentElement.scrollHeight - window.innerHeight,
+      mainScrolls: main.scrollHeight > main.clientHeight,
+    };
+  });
+  expect(size.mainScrolls).toBe(true);
+  expect(size.documentOverflow).toBe(0);
+});
