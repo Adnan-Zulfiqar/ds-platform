@@ -10,6 +10,15 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - blank space below the Integrations page
+
+- **Symptom:** with a WooCommerce store connected, the whole page scrolled past
+  the app into a large empty area, with two scrollbars.
+- **Cause:** the store card's screen-reader-only label is absolutely
+  positioned, and the shell's scroll area was not its containing block, so the
+  label stretched the document.
+- **Fix:** the shell's `main` is now `relative`, which covers every page.
+
 ### Fixed - category import: the same product twice on one page
 
 - **Symptom (production, 2026-12-18):** starting a page failed with "Another

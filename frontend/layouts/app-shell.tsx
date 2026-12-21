@@ -45,8 +45,10 @@ export function AppShell({ children }: { children: ReactNode }) {
               the ones that move the sequential-focus start on a fragment jump.
               `min-w-0` stops a wide child — a table, a chart — forcing the
               whole shell to scroll horizontally instead of scrolling within
-              its own box. */}
-          <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 overflow-y-auto outline-none">
+              its own box. `relative` keeps absolutely positioned content
+              (every `sr-only` label) inside this scroll area; without it they
+              stretch the document and leave blank space below the shell. */}
+          <main id="main-content" tabIndex={-1} className="relative min-w-0 flex-1 overflow-y-auto outline-none">
             {children}
           </main>
         </div>
