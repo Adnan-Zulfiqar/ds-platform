@@ -10,6 +10,22 @@ production release.
 
 ## [Unreleased]
 
+### Changed - draft editor: the rich-text editor loads when it is needed
+
+- **Measured first (local production build, 2026-12-22).** The draft editor
+  page shipped 971 kB of page JavaScript (297 kB gzipped), more than twice
+  any other merchant page (the Drafts list is 415 kB, 132 kB gzipped). 572 kB
+  of it (170 kB gzipped) was the rich-text editor, which only the
+  Description tab shows; the page opens on Overview.
+- **Change:** the editor is fetched apart from the page: two seconds after
+  the page appears, or when the Description tab is opened, whichever is
+  first. Until it arrives the tab shows the placeholder it already showed
+  while the editor started up.
+- **After:** 529 kB (160 kB gzipped) for the page, same build and method:
+  the chunks named in the route's client manifest, summed.
+- **Not measured:** load time in a browser, or on production. Not run: the
+  Playwright description-editor spec, which needs the whole stack.
+
 ### Fixed - blank space below the Integrations page
 
 - **Symptom:** with a WooCommerce store connected, the whole page scrolled past
