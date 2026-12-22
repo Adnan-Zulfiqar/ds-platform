@@ -31,6 +31,14 @@ PR). Status: **implemented; verified against a faked WooCommerce API only.**
     addresses are unwrapped first);
   - the connection is pinned to the vetted address;
   - redirects are refused, and the merchant is told the target.
+- **One connection per unit of work (2026-12-22).** Inside
+  `WooCommerceClient.keep_alive()` the calls share a connection, so the TLS
+  handshake is paid once. The check above is still made for every call, and
+  a call can only use a connection opened to the address that call was
+  vetted for. A connection idle for more than 2 seconds is not reused: web
+  servers close idle connections (Apache and LiteSpeed after 5 seconds by
+  default), and a request written to a closing connection is lost. A call
+  outside a block opens its own connection, as before.
 - **Explicit readiness.** Shopify is now a named case in publish readiness.
   A future channel added without rules of its own is refused instead of
   being checked against Shopify's.

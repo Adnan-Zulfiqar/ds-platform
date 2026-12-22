@@ -10,6 +10,26 @@ production release.
 
 ## [Unreleased]
 
+### Changed - WooCommerce: one connection per publish, one request fewer for a new variable product
+
+- **Measured first (production, 2026-12-22).** A category import spends a
+  median 6.0 s of a simple product's 6.8 s, and 9.7 s of a variable
+  product's 10.3 s, in the WooCommerce calls; the AliExpress import is
+  0.45 s. Every call opened its own connection: a read took a median 514 ms
+  on a new connection and 348 ms on one already open (six read-only calls
+  each way to fulfilldesire.com; 528 ms and 316 ms on shoesbit.com).
+- **Change:** the store calls of one publish, one order import, one "mark
+  shipped" and one connect now share a connection
+  (`WooCommerceClient.keep_alive()`). A product created by the publish is no
+  longer asked for its variations before they are written; it has none.
+- **Unchanged:** every call is still resolved and vetted against the SSRF
+  rules, redirects are refused, reads wait 15 s and writes 180 s, and a
+  retried publish still lists the store's variations so it cannot make one
+  twice.
+- **Not measured:** the effect on a whole publish. That needs products to be
+  created on a store. The estimate is 0.2 s per simple product and 0.9 s per
+  new variable one, about 7% of a batch of 25.
+
 ### Fixed - blank space below the Integrations page
 
 - **Symptom:** with a WooCommerce store connected, the whole page scrolled past

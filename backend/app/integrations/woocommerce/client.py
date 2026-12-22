@@ -15,7 +15,8 @@ an error.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from typing import Any, Final
 from urllib.parse import urlencode, urlparse
 
@@ -33,6 +34,12 @@ TIMEOUT: Final = httpx.Timeout(15.0, connect=5.0)
 WRITE_TIMEOUT: Final = httpx.Timeout(180.0, connect=5.0)
 #: A settings or product response is a few KiB; this bounds a hostile site.
 MAX_BODY: Final = 2_097_152
+#: A kept connection idle for longer than this is not reused. Web servers
+#: close idle connections themselves (Apache and LiteSpeed after 5 s by
+#: default), and a request written to a connection the server is closing is
+#: lost. Calls inside one unit of work follow each other within milliseconds,
+#: so this costs nothing and keeps well inside the server's own limit.
+KEEP_ALIVE_IDLE_SECONDS: Final = 2.0
 _REDIRECTS: Final = frozenset({301, 302, 303, 307, 308})
 
 #: Seams for tests. Production uses the system resolver and the real network.
@@ -107,6 +114,48 @@ class WooCommerceClient:
     def __init__(self, *, site_url: str, consumer_key: str, consumer_secret: str) -> None:
         self.site_url = normalise_site_url(site_url)
         self._auth = httpx.BasicAuth(consumer_key, consumer_secret)
+        self._kept: httpx.AsyncClient | None = None
+
+    @asynccontextmanager
+    async def keep_alive(self) -> AsyncIterator[None]:
+        """Send the calls made inside the block over one connection.
+
+        Without it every call opens its own connection, and the TLS handshake
+        is a third of a read: from the production server on 2026-12-22 a
+        ``GET /products?sku=`` took a median 514 ms on a new connection and
+        348 ms on one already open (fulfilldesire.com, six calls each). A
+        publish makes two to five calls, an order import up to ten.
+
+        Scoped to a block, not to the object, because the tasks run each unit
+        of work in its own event loop (``asyncio.run``) and a connection must
+        not outlive the loop that opened it.
+
+        The SSRF contract is unchanged. Every call still resolves and vets
+        the address, and the pool keys a connection by the vetted address it
+        was opened to, so a call is only ever sent to an address that passed
+        the check made for that call.
+        """
+        if self._kept is not None:  # nested: the outer block owns the connection
+            yield
+            return
+        async with httpx.AsyncClient(**self._client_options()) as kept:
+            self._kept = kept
+            try:
+                yield
+            finally:
+                self._kept = None
+
+    def _client_options(self) -> dict[str, Any]:
+        options: dict[str, Any] = {
+            "follow_redirects": False,
+            "trust_env": False,
+            "verify": True,
+            "auth": self._auth,
+            "limits": httpx.Limits(keepalive_expiry=KEEP_ALIVE_IDLE_SECONDS),
+        }
+        if _transport is not None:
+            options["transport"] = _transport
+        return options
 
     async def get(self, path: str, params: dict[str, str] | None = None) -> Any:
         return await self._request("GET", path, params=params)
@@ -136,49 +185,12 @@ class WooCommerceClient:
         except ImageFetchError:
             raise WooCommerceUrlRejectedError() from None
 
-        kwargs: dict[str, Any] = {
-            "timeout": TIMEOUT if method == "GET" else WRITE_TIMEOUT,
-            "follow_redirects": False,
-            "trust_env": False,
-            "verify": True,
-            "auth": self._auth,
-        }
-        if _transport is not None:
-            kwargs["transport"] = _transport
         try:
-            async with (
-                httpx.AsyncClient(**kwargs) as client,
-                client.stream(
-                    method,
-                    connection_url,
-                    headers={"Host": hostname, "Accept": "application/json"},
-                    json=body,
-                    extensions={"sni_hostname": hostname},
-                ) as response,
-            ):
-                if response.status_code in _REDIRECTS:
-                    raise WooCommerceUrlRejectedError(
-                        "The store address redirects elsewhere. Enter the address it redirects to.",
-                        details={"location": response.headers.get("location", "")[:300]},
-                    )
-                if response.status_code in (401, 403):
-                    raise WooCommerceAuthError()
-                received = bytearray()
-                async for chunk in response.aiter_bytes():
-                    received.extend(chunk)
-                    if len(received) > MAX_BODY:
-                        raise WooCommerceError("The store's response was too large.")
-                # A 404 *from the REST API* (JSON with a message: "invalid
-                # product id") is an answer; a 404 page is a site without one.
-                if response.status_code == 404 and _store_message(bytes(received)) is None:
-                    raise WooCommerceUnreachableError(
-                        "No WooCommerce REST API was found at that address. Check that "
-                        "WooCommerce is installed and permalinks are enabled."
-                    )
-                if 400 <= response.status_code < 500:
-                    raise WooCommerceRejectedError(_store_message(bytes(received)))
-                if response.status_code >= 400:
-                    raise WooCommerceError(details={"status": response.status_code})
+            if self._kept is not None:
+                received = await self._send(self._kept, method, connection_url, hostname, body)
+            else:
+                async with httpx.AsyncClient(**self._client_options()) as once:
+                    received = await self._send(once, method, connection_url, hostname, body)
         except httpx.TimeoutException:
             raise WooCommerceUnreachableError() from None
         except httpx.RequestError:
@@ -187,6 +199,47 @@ class WooCommerceClient:
             return json.loads(bytes(received))
         except ValueError:
             raise WooCommerceError("The store did not answer with JSON.") from None
+
+    @staticmethod
+    async def _send(
+        client: httpx.AsyncClient,
+        method: str,
+        connection_url: str,
+        hostname: str,
+        body: dict[str, Any] | None,
+    ) -> bytearray:
+        async with client.stream(
+            method,
+            connection_url,
+            headers={"Host": hostname, "Accept": "application/json"},
+            json=body,
+            timeout=TIMEOUT if method == "GET" else WRITE_TIMEOUT,
+            extensions={"sni_hostname": hostname},
+        ) as response:
+            if response.status_code in _REDIRECTS:
+                raise WooCommerceUrlRejectedError(
+                    "The store address redirects elsewhere. Enter the address it redirects to.",
+                    details={"location": response.headers.get("location", "")[:300]},
+                )
+            if response.status_code in (401, 403):
+                raise WooCommerceAuthError()
+            received = bytearray()
+            async for chunk in response.aiter_bytes():
+                received.extend(chunk)
+                if len(received) > MAX_BODY:
+                    raise WooCommerceError("The store's response was too large.")
+            # A 404 *from the REST API* (JSON with a message: "invalid
+            # product id") is an answer; a 404 page is a site without one.
+            if response.status_code == 404 and _store_message(bytes(received)) is None:
+                raise WooCommerceUnreachableError(
+                    "No WooCommerce REST API was found at that address. Check that "
+                    "WooCommerce is installed and permalinks are enabled."
+                )
+            if 400 <= response.status_code < 500:
+                raise WooCommerceRejectedError(_store_message(bytes(received)))
+            if response.status_code >= 400:
+                raise WooCommerceError(details={"status": response.status_code})
+            return received
 
 
 __all__ = [
