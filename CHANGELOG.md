@@ -10,6 +10,25 @@ production release.
 
 ## [Unreleased]
 
+### Changed - Drafts and Products lists no longer load every variant and image
+
+- **Measured first (production data, read-only, 2026-12-22).** A page of the
+  Drafts or Products list ran four queries: the count, the page, and one
+  each for every variant and every image of the products on it. 25 drafts
+  brought 111 variants and 150 images; 100 products brought 368 and 593. No
+  list response carries them; a row shows a variant count, which the page
+  query already returns.
+- **Change:** the list query asks for the products alone. Two queries a page.
+- **After, same script, same data, best of nine runs in the backend
+  container:** 25 drafts 64.9 ms to 19.5 ms; 25 products 33.9 ms to 16.7 ms;
+  100 products 59.4 ms to 30.5 ms. This is the repository call and the
+  response mapping, not a whole HTTP request, and the runs were noisy
+  (medians of 147 ms and 50 ms before, 23 ms and 19 ms after).
+- **Guard:** reading `variants` or `images` from a list row now raises
+  instead of returning an empty list. The detail read is unchanged.
+- **Also affects** the operator's workspace product list, which uses the same
+  query and the same scalar fields.
+
 ### Fixed - blank space below the Integrations page
 
 - **Symptom:** with a WooCommerce store connected, the whole page scrolled past
