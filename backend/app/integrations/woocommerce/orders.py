@@ -39,6 +39,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
+from app.integrations.woocommerce.client import WooCommerceClient
 from app.integrations.woocommerce.connection import WooCommerceConnectionService
 from app.models.order import (
     FulfillmentStatus,
@@ -129,6 +130,20 @@ class WooCommerceOrderService:
             raise NotFoundError.for_resource("Store", store_id)
         client = self.connections.client_for(store)
         since = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+        async with client.keep_alive():
+            fetched, created, updated = await self._import_pages(store, client, since)
+        logger.info(
+            "woocommerce_orders_imported",
+            store_id=str(store.id),
+            fetched=fetched,
+            created=created,
+            updated=updated,
+        )
+        return OrderImportOutcome(fetched=fetched, created=created, updated=updated)
+
+    async def _import_pages(
+        self, store: Store, client: WooCommerceClient, since: str
+    ) -> tuple[int, int, int]:
         fetched = created = updated = 0
         for page in range(1, _MAX_PAGES + 1):
             batch = await client.get(
@@ -153,14 +168,7 @@ class WooCommerceOrderService:
                 updated += outcome == "updated"
             if len(batch) < _PAGE_SIZE:
                 break
-        logger.info(
-            "woocommerce_orders_imported",
-            store_id=str(store.id),
-            fetched=fetched,
-            created=created,
-            updated=updated,
-        )
-        return OrderImportOutcome(fetched=fetched, created=created, updated=updated)
+        return fetched, created, updated
 
     async def refresh_order(self, store: Store, order_id: str) -> str:
         """W4b: fetch one order's current state from the store and upsert it.
@@ -331,13 +339,14 @@ class WooCommerceOrderService:
         client = self.connections.client_for(store)
         remote_id = order.external_id.split(":", 1)[-1]
 
-        await client.put(f"/orders/{remote_id}", {"status": "completed"})
         note = f"Shipped with {company}, tracking number {tracking_number}."
         if tracking_url:
             note += f" Track it: {tracking_url}"
-        await client.post(
-            f"/orders/{remote_id}/notes", {"note": note, "customer_note": notify_customer}
-        )
+        async with client.keep_alive():
+            await client.put(f"/orders/{remote_id}", {"status": "completed"})
+            await client.post(
+                f"/orders/{remote_id}/notes", {"note": note, "customer_note": notify_customer}
+            )
 
         shipment = Shipment(
             tenant_id=order.tenant_id,

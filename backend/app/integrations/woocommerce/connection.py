@@ -111,6 +111,22 @@ class WooCommerceConnectionService(BaseService):
         site = normalise_site_url(site_url)
 
         client = WooCommerceClient(site_url=site, consumer_key=key, consumer_secret=secret)
+        # The settings read and the webhook calls that follow share a connection.
+        async with client.keep_alive():
+            return await self._connect_verified(
+                client, name=name, site=site, key=key, secret=secret, user_id=user_id
+            )
+
+    async def _connect_verified(
+        self,
+        client: WooCommerceClient,
+        *,
+        name: str,
+        site: str,
+        key: str,
+        secret: str,
+        user_id: uuid.UUID | None,
+    ) -> Store:
         currency = _currency_from(await client.get("/settings/general"))
         if currency is None:
             raise ValidationError(
