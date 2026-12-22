@@ -21,8 +21,9 @@ EXPECTED_TASKS = {
     "cleanup.old_notifications",
 }
 
+# ``inventory-sync`` left the schedule on 2026-12-22 (owner decision: no
+# scheduled resync of imported products); see test_scheduled_product_resync.py.
 EXPECTED_BEAT = {
-    "inventory-sync",
     "pricing-recalculate",
     "automation-run",
     "shipment-refresh",

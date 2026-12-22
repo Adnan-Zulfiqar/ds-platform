@@ -337,9 +337,9 @@ Three decisions:
 
 | Job | Behaviour while a workspace needs a reconnect |
 |---|---|
-| `products.sweep_stale` | its products are left out; one `product_sweep_skipped_reconnect_required` line with the workspace count |
+| `products.sweep_stale` (not scheduled since 2026-12-22) | its products are left out; one `product_sweep_skipped_reconnect_required` line with the workspace count |
 | `products.sync_one` | returns without a call; the product is not marked `unavailable` |
-| `inventory.sync` | fans out to `connected` workspaces only; a workspace that turns out to need a reconnect is skipped with one `inventory_sync_skipped_reconnect_required` line |
+| `inventory.sync` (not scheduled since 2026-12-22) | fans out to `connected` workspaces only; a workspace that turns out to need a reconnect is skipped with one `inventory_sync_skipped_reconnect_required` line |
 | an inventory run that meets the refusal part-way | stops, is recorded `failed` with the code, one notification linking to Integrations |
 
 The merchant sees it on the AliExpress card ("Reconnect required", with our
@@ -369,6 +369,47 @@ down for **every tenant**.
 
 Counted per tenant so one busy workspace cannot consume the whole allowance and
 starve the others.
+
+### What a background task does when the quota is spent
+
+The limiter's refusal says when the window reopens (`retry_after_seconds`).
+`BaseTask.retry` (`app/workers/base.py`) reschedules the task for that moment
+plus up to 5 seconds of spread, and allows 12 such waits instead of the
+ordinary 3 retries. Before 2026-12-22 the refusal went through the ordinary
+exponential backoff: three retries within a few seconds, all inside the same
+window, then `task_failed_permanently`.
+
+### Imported products are not resynced on a schedule
+
+Owner decision, 2026-12-22: a product is imported once. Its price, stock and
+variants are fetched from AliExpress again only when the merchant asks:
+`POST /products/{id}/sync`, `POST /inventory/sync`, or an automation rule the
+merchant created. Until then beat ran `products.sweep_stale` every 12 hours
+and `inventory.sync` every 6 hours; both are off the schedule. The tasks are
+still registered and can be sent by hand. The order sync
+(`orders.sync_all`) and the tracking sync stay scheduled: they follow orders,
+not products.
+
+Trade-off: a supplier price or stock change is no longer noticed
+automatically. A listing can stay on a sales channel at an old price, or in
+stock after the supplier has sold out, until the merchant refreshes it.
+
+Known limitations:
+
+- Quota waits and ordinary failures share Celery's one retry counter. A task
+  that has waited for the quota more than 3 times and then fails for another
+  reason is not retried again.
+- A rate-limit answer from AliExpress itself that carries no `Retry-After`
+  names no wait, so it still gets the ordinary backoff and 3 retries.
+- A manual inventory sync and the automation runner refresh products in a
+  loop inside one request or task and are not paced. Past the quota, the
+  remaining products in that run are recorded as failed for that run, and a
+  background task running at the same time waits rather than fails, up to
+  the 12 waits.
+- The configured quota (`ALIEXPRESS_RATE_LIMIT_REQUESTS`, default 60 per 60
+  seconds) is this platform's own conservative figure. It was not raised: no
+  documented AliExpress limit is recorded in this repository to compare it
+  with.
 
 ---
 
