@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -247,6 +248,26 @@ class WooCommercePublishService:
         expected_updated_at: datetime | None,
         as_draft: bool = False,
     ) -> WooCommercePublishResult:
+        # The store calls of one publish share a connection; it is opened by
+        # ``_publish`` once the store is known and closed here on every exit.
+        async with AsyncExitStack() as connection:
+            return await self._publish(
+                connection,
+                product_id=product_id,
+                store_id=store_id,
+                expected_updated_at=expected_updated_at,
+                as_draft=as_draft,
+            )
+
+    async def _publish(
+        self,
+        connection: AsyncExitStack,
+        *,
+        product_id: uuid.UUID,
+        store_id: uuid.UUID,
+        expected_updated_at: datetime | None,
+        as_draft: bool,
+    ) -> WooCommercePublishResult:
         # Track E6b: a new listing must fit the plan (republishing is free).
         from app.services.entitlements import BillingGate
 
@@ -263,6 +284,7 @@ class WooCommercePublishService:
         store = await self.stores.get_by_id_or_raise(store_id)
         product = await self._load_product(product_id)
         client = self.connections.client_for(store)
+        await connection.enter_async_context(client.keep_alive())
 
         publish_quantity = await StockSettingsService(self.session).publish_quantity()
         title, description = listing_text(product, channel="woocommerce")
@@ -318,7 +340,11 @@ class WooCommercePublishService:
         variant_map: dict[str, str] = {}
         if variable is not None:
             variant_map = await self._write_variations(
-                client, external_id, variable, known_images=known_images
+                client,
+                external_id,
+                variable,
+                known_images=known_images,
+                parent_is_new=remote_id is None,
             )
             if remote_id is None and not as_draft:
                 remote = await client.put(f"/products/{external_id}", {"status": _LIVE_STATUS})
@@ -391,6 +417,7 @@ class WooCommercePublishService:
         terms: VariableTerms,
         *,
         known_images: dict[str, int],
+        parent_is_new: bool = False,
     ) -> dict[str, str]:
         """Bring the store's variations in line with the draft's variants.
 
@@ -406,10 +433,16 @@ class WooCommercePublishService:
         once (``known_images`` maps an image address to the media id it
         already has, from the parent or an earlier chunk), and variations
         go in chunks of ``_WRITE_CHUNK``.
+
+        ``parent_is_new``: the parent was created by this very publish, so
+        the store has no variations to match and the listing request is
+        skipped. A retry never takes this path: it finds the parent by its
+        listing or its SKU, so it is not new, and the variations the first
+        attempt made are listed and matched as before.
         """
         remote_by_sku: dict[str, dict[str, Any]] = {}
         page = 1
-        while True:
+        while not parent_is_new:
             rows = await client.get(
                 f"/products/{parent_id}/variations",
                 {"per_page": str(BATCH_LIMIT), "page": str(page)},

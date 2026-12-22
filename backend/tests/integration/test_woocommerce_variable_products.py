@@ -311,6 +311,54 @@ async def test_labels_that_are_not_attributes_become_one_option_attribute(
     ]
 
 
+# -- What a publish costs the store -------------------------------------------
+
+
+async def test_a_new_variable_product_is_not_asked_for_its_variations(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    """Every request boots WordPress. A product this publish has just
+    created has no variations, so listing them first is a wasted request."""
+    owner, store_id = await connected(client)
+    product_id, _ = await variable_draft(db_session, owner)
+    shop.calls.clear()
+
+    await publish(client, owner, product_id, store_id)
+
+    [parent] = shop.products.values()
+    assert shop.calls == [
+        ("GET", "/products"),  # the search by SKU that keeps a retry from duplicating
+        ("POST", "/products"),
+        ("POST", f"/products/{parent['id']}/variations/batch"),
+        ("PUT", f"/products/{parent['id']}"),
+    ]
+
+
+async def test_a_republish_still_lists_the_variations_it_must_match(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    shop: FakeWoo,  # noqa: F811
+) -> None:
+    """The listing is what lets a second publish update, not duplicate."""
+    owner, store_id = await connected(client)
+    product_id, _ = await variable_draft(db_session, owner)
+    await publish(client, owner, product_id, store_id)
+    [parent] = shop.products.values()
+    shop.calls.clear()
+
+    await publish(client, owner, product_id, store_id)
+
+    assert shop.calls == [
+        ("GET", f"/products/{parent['id']}"),
+        ("PUT", f"/products/{parent['id']}"),
+        ("GET", f"/products/{parent['id']}/variations"),
+        ("POST", f"/products/{parent['id']}/variations/batch"),
+    ]
+    assert len(shop.variations[parent["id"]]) == 3
+
+
 # -- Republish ----------------------------------------------------------------
 
 
