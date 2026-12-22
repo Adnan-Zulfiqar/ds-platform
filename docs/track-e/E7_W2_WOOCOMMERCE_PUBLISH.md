@@ -143,6 +143,33 @@ order:
 A retry after a lost response therefore adopts the product instead of
 creating a second one.
 
+## What one publish costs (measured 2026-12-22)
+
+Every request to the store boots WordPress, so the number of requests is
+the cost, and a write that carries new images is slow because WordPress
+downloads each one before it answers.
+
+| Publish | Requests |
+|---|---|
+| New simple product | search by SKU, create |
+| New variable product | search by SKU, create, one batch per 20 variations (fewer per batch when they bring new images), and "go live" unless it stays a draft |
+| Update | read by id, update; for a variable product also the variations listing and the batches |
+
+- **The requests of one publish share one connection.** From the production
+  server, six read-only calls each way to fulfilldesire.com: a median 514 ms
+  per call on a new connection, 348 ms on one already open. The same test
+  on shoesbit.com gave 528 ms and 316 ms.
+- **A product created by this publish is not asked for its variations.** It
+  has none. A retry finds the product by its listing or SKU, so it is not
+  new, and the listing that keeps it from making duplicates is still read.
+- **Not measured: a write.** The saving on a whole publish is the figures
+  above times the requests saved, an estimate of about 0.2 s for a simple
+  product and about 0.9 s for a new variable one. Measuring it means
+  creating products on a store, which was not done.
+- **Most of the time is WordPress downloading images**, which DropPilot
+  cannot shorten from outside. See `docs/CATEGORY_BATCH_IMPORT.md`, "How
+  long a batch takes".
+
 ## Known limitations
 
 - **Images are sent on create only.** WooCommerce downloads every image URL

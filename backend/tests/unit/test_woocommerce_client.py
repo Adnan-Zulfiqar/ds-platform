@@ -127,3 +127,141 @@ async def test_an_oversized_response_is_cut_off(monkeypatch: pytest.MonkeyPatch)
     install(monkeypatch, lambda _r: httpx.Response(200, content=b"[" + b" " * (woo.MAX_BODY + 1)))
     with pytest.raises(woo.WooCommerceError):
         await client().get("/settings/general")
+
+
+# -- One connection for the calls of one unit of work ------------------------
+
+
+class CountingTransport(httpx.MockTransport):
+    """Counts how often a connection pool is opened and closed. Each
+    ``httpx.AsyncClient`` enters its transport once, so this is the number of
+    separate connections (and TLS handshakes) the calls would cost."""
+
+    opened = 0
+    closed = 0
+
+    async def __aenter__(self) -> CountingTransport:
+        self.opened += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.closed += 1
+
+
+def install_counting(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[httpx.Request], httpx.Response] = lambda _r: httpx.Response(200, json=[]),
+) -> tuple[CountingTransport, list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    transport = CountingTransport(record)
+    monkeypatch.setattr(woo, "_resolver", lambda _host: [PUBLIC_IP])
+    monkeypatch.setattr(woo, "_transport", transport)
+    return transport, seen
+
+
+async def test_calls_outside_a_keep_alive_block_each_open_their_own_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, seen = install_counting(monkeypatch)
+    store = client()
+    for _ in range(3):
+        await store.get("/products")
+    assert len(seen) == 3
+    assert (transport.opened, transport.closed) == (3, 3)
+
+
+async def test_calls_inside_a_keep_alive_block_share_one_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, seen = install_counting(monkeypatch)
+    store = client()
+    async with store.keep_alive():
+        await store.get("/products", {"sku": "dp-1"})
+        await store.post("/products", {"name": "x"})
+        await store.put("/products/7", {"status": "publish"})
+        assert transport.closed == 0
+    assert [r.method for r in seen] == ["GET", "POST", "PUT"]
+    assert (transport.opened, transport.closed) == (1, 1)
+
+
+async def test_a_nested_keep_alive_block_uses_the_outer_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, _seen = install_counting(monkeypatch)
+    store = client()
+    async with store.keep_alive():
+        async with store.keep_alive():
+            await store.get("/products")
+        # The inner block must not close what the outer one still uses.
+        assert transport.closed == 0
+        await store.get("/products")
+    assert (transport.opened, transport.closed) == (1, 1)
+
+
+async def test_the_connection_is_closed_when_a_call_in_the_block_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, _seen = install_counting(monkeypatch, lambda _r: httpx.Response(401, json={}))
+    store = client()
+    with pytest.raises(WooCommerceAuthError):
+        async with store.keep_alive():
+            await store.get("/products")
+    assert (transport.opened, transport.closed) == (1, 1)
+    # Nothing is left behind: the next call stands on its own.
+    with pytest.raises(WooCommerceAuthError):
+        await store.get("/products")
+    assert (transport.opened, transport.closed) == (2, 2)
+
+
+async def test_every_call_in_a_keep_alive_block_is_still_vetted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The SSRF check is per call, not per connection: a name that starts
+    resolving to a private address mid-block is refused and never contacted."""
+    _transport, seen = install_counting(monkeypatch)
+    store = client()
+    async with store.keep_alive():
+        await store.get("/products")
+        monkeypatch.setattr(woo, "_resolver", lambda _host: ["169.254.169.254"])
+        with pytest.raises(WooCommerceUrlRejectedError):
+            await store.get("/products")
+    assert len(seen) == 1
+    assert seen[0].url.host == PUBLIC_IP
+
+
+async def test_a_redirect_is_still_refused_inside_a_keep_alive_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _transport, seen = install_counting(
+        monkeypatch, lambda _r: httpx.Response(302, headers={"location": "http://10.0.0.1/"})
+    )
+    store = client()
+    with pytest.raises(WooCommerceUrlRejectedError):
+        async with store.keep_alive():
+            await store.get("/products")
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("kept", [False, True])
+async def test_reads_keep_the_short_timeout_and_writes_the_long_one(
+    monkeypatch: pytest.MonkeyPatch, kept: bool
+) -> None:
+    """WordPress downloads images inside a write, so writes wait longer. That
+    must hold on a kept connection too, where the timeout is set per call."""
+    _transport, seen = install_counting(monkeypatch)
+    store = client()
+    if kept:
+        async with store.keep_alive():
+            await store.get("/products")
+            await store.post("/products", {"name": "x"})
+    else:
+        await store.get("/products")
+        await store.post("/products", {"name": "x"})
+    read, write = (request.extensions["timeout"]["read"] for request in seen)
+    assert read == woo.TIMEOUT.read
+    assert write == woo.WRITE_TIMEOUT.read

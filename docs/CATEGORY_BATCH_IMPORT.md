@@ -159,6 +159,33 @@ database is unreachable) propagates to `BaseTask`'s retry.
 One product at a time: each is AliExpress calls plus several calls to the
 merchant's own hosting.
 
+## How long a batch takes
+
+Measured on production from the rows' own timestamps (`started_at`,
+`finished_at`, and the import history), 1,251 uploaded products on
+2026-12-18 and 19, fulfilldesire.com:
+
+| | Median | 95th percentile |
+|---|---|---|
+| A batch of 25 | 266 s | (see the note on interrupted batches) |
+| One simple product | 6.8 s | 12.2 s |
+| One product with variants (7 on average) | 10.3 s | 19.8 s |
+| of which the AliExpress import | 0.45 s | 1.4 s |
+| of which the WooCommerce upload | 6.0 s simple, 9.7 s with variants | 11.5 s, 19.3 s |
+
+- **Over 90% of the time is the WooCommerce upload**, and most of that is
+  WordPress downloading the product's images (six on average) inside the
+  create request.
+- **Batches that took hours were interrupted, not slow.** 414 products
+  started between 06:00 and 07:00 on 2026-12-18 finished up to 2.4 hours
+  later. The server was redeployed four times that morning and a task cut
+  short is delivered again; that this is the cause is inferred from the
+  deploy times, the worker logs for those hours are gone.
+- Since 2026-12-22 the store calls of one product share a connection and a
+  new product's variations are not listed first, an estimated 0.2 to 0.9 s
+  per product (see `docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md`). Not yet
+  measured on a real batch.
+
 ## Known limitations
 
 - Everything under "what is not verified" and "what a batch does today".
