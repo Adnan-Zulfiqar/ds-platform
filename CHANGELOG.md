@@ -28,6 +28,37 @@ production release.
   instead of returning an empty list. The detail read is unchanged.
 - **Also affects** the operator's workspace product list, which uses the same
   query and the same scalar fields.
+### Changed - imported products are no longer resynced from AliExpress on a schedule (owner decision 2026-12-22)
+
+- **Why:** "once imported, done; only check when the user asks." The
+  scheduled resync was also what exhausted the workspace's AliExpress quota.
+- **What:** `products.sweep_stale` (every 12 hours) and `inventory.sync`
+  (every 6 hours) are off the beat schedule. Both tasks stay registered. A
+  product is refreshed when the merchant asks: `POST /products/{id}/sync`,
+  `POST /inventory/sync`, or an automation rule they created. The order sync
+  and the tracking sync stay scheduled.
+- **Trade-off:** a supplier price or stock change is no longer picked up
+  automatically, so a listing can stay at an old price or in stock after the
+  supplier has sold out until the merchant refreshes it.
+- **No per-workspace switch was added.** The stores' `inventory_sync_enabled`
+  and `pricing_sync_enabled` decide what is pushed to a sales channel, not
+  whether products are fetched from the supplier, and the owner's rule is for
+  every workspace.
+
+### Fixed - a task refused by the AliExpress quota failed permanently within seconds
+
+- **Symptom (production worker logs, 48 hours to 2026-12-21):** 287
+  `products.sync_one` and 68 `orders.sync_one_store` tasks ended in
+  `task_failed_permanently` with `AliExpressRateLimitError`.
+- **Cause:** a refused task was retried by the ordinary exponential backoff
+  (about 1, 2 and 4 seconds), so all 3 retries fell inside the same 60-second
+  quota window, although the limiter had said how long to wait.
+- **Fix:** a task whose failure states a wait (`retry_after_seconds`) is
+  rescheduled after that wait plus up to 5 seconds, and may wait 12 times
+  instead of 3 (`BaseTask.retry`). The quota itself is unchanged.
+- **Not verified:** unit tests only. Not run against a broker, Redis or
+  AliExpress, and not deployed. Limitations are listed under "Rate limiting"
+  in `docs/ALIEXPRESS_INTEGRATION.md`.
 ### Changed - WooCommerce: one connection per publish, one request fewer for a new variable product
 
 - **Measured first (production, 2026-12-22).** A category import spends a

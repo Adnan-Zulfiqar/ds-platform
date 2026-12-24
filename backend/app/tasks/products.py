@@ -2,7 +2,9 @@
 
 Refreshing a product's price, stock and variants from its supplier. This is the
 inventory and price synchronisation foundation: the mechanism exists and runs,
-but nothing schedules it yet.
+but nothing schedules it. Beat ran the sweep every twelve hours until
+2026-12-22, when the owner decided that an imported product is refreshed only
+when the merchant asks (``POST /products/{id}/sync``, ``POST /inventory/sync``).
 
 **Follows the Phase 3 task pattern exactly** — see
 ``app.tasks.integrations.aliexpress``. No new queue abstraction is introduced,
