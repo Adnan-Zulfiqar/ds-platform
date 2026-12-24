@@ -6,7 +6,19 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 
-import { apiClient } from "@/lib/api-client";
+import { ApiError, apiClient } from "@/lib/api-client";
+import {
+  awaitConfirmation,
+  CHECKING_MESSAGE,
+  isPublishOutcomeUnknown,
+  listingForStore,
+  PUBLISH_UNCONFIRMED,
+  resultFromListing,
+  SLOW_MESSAGE,
+  SLOW_NOTICE_AFTER_MS,
+  unconfirmedMessage,
+  WOOCOMMERCE_PUBLISH_TIMEOUT_MS,
+} from "@/lib/woocommerce-publish";
 import { toListParams } from "@/services/list-query";
 import type {
   DraftPricingApplyPayload,
@@ -87,12 +99,93 @@ export interface PublishDraftPayload {
 export async function publishDraft(
   channel: "shopify" | "ebay" | "woocommerce",
   payload: PublishDraftPayload,
+  options: PublishDraftOptions = {},
 ): Promise<ShopifyPublishResult> {
+  if (channel === "woocommerce") {
+    return publishToWooCommerce(payload, options);
+  }
   const { data } = await apiClient.post<ShopifyPublishResult>(
     `/integrations/${channel}/publish`,
     payload,
   );
   return data;
+}
+
+export interface PublishDraftOptions {
+  /** WooCommerce only: called with a plain-language note while the publish
+   * is slow or its outcome is being checked. Never an error. */
+  onProgress?: (message: string) => void;
+}
+
+async function fetchDraftListings(productId: string): Promise<StoreListing[]> {
+  const { data } = await apiClient.get<StoreListing[]>(`/drafts/${productId}/listings`);
+  return data;
+}
+
+/**
+ * Publish to WooCommerce, where no answer is not a failure.
+ *
+ * The publish runs inside the request and can take minutes (see
+ * `lib/woocommerce-publish.ts` for the measurements), so this call waits
+ * longer than the client's general timeout. If it still gets no answer, the
+ * listing the server records on success is read back: when that proves the
+ * product was created, the result is returned as if the request had answered.
+ * Otherwise an error with code `publish_unconfirmed` is raised, which says
+ * the outcome is unknown, not that it failed.
+ *
+ * The request is never repeated from here. The server would handle a repeat
+ * correctly (it takes the product's row lock, then looks the product up by
+ * its listing and by SKU before creating anything), but a second run while
+ * WordPress is still working on the first is exactly the pressure this
+ * avoids.
+ */
+async function publishToWooCommerce(
+  payload: PublishDraftPayload,
+  options: PublishDraftOptions,
+): Promise<ShopifyPublishResult> {
+  // Read before publishing: afterwards it is too late to tell a listing this
+  // publish made from one that was already there. `undefined` = unreadable.
+  let before: StoreListing | null | undefined;
+  try {
+    before = listingForStore(await fetchDraftListings(payload.productId), payload.storeId);
+  } catch {
+    before = undefined;
+  }
+
+  const slowNotice = setTimeout(
+    () => options.onProgress?.(SLOW_MESSAGE),
+    SLOW_NOTICE_AFTER_MS,
+  );
+  try {
+    const { data } = await apiClient.post<ShopifyPublishResult>(
+      "/integrations/woocommerce/publish",
+      payload,
+      { timeout: WOOCOMMERCE_PUBLISH_TIMEOUT_MS },
+    );
+    return data;
+  } catch (error) {
+    if (!(error instanceof ApiError) || !isPublishOutcomeUnknown(error)) {
+      throw error;
+    }
+    clearTimeout(slowNotice);
+    if (before === null) {
+      options.onProgress?.(CHECKING_MESSAGE);
+      const outcome = await awaitConfirmation(before, payload.storeId, {
+        readListings: () => fetchDraftListings(payload.productId),
+        wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      });
+      if (outcome.kind === "confirmed") {
+        return resultFromListing(outcome.listing, { asDraft: payload.asDraft === true });
+      }
+    }
+    throw new ApiError({
+      code: PUBLISH_UNCONFIRMED,
+      message: unconfirmedMessage(before),
+      status: null,
+    });
+  } finally {
+    clearTimeout(slowNotice);
+  }
 }
 
 export function useDraft(id: string): UseQueryResult<ProductDetail> {
@@ -305,12 +398,7 @@ export function useDraftListings(
 ): UseQueryResult<StoreListing[]> {
   return useQuery({
     queryKey: draftKeys.listings(productId),
-    queryFn: async () => {
-      const { data } = await apiClient.get<StoreListing[]>(
-        `/drafts/${productId}/listings`,
-      );
-      return data;
-    },
+    queryFn: () => fetchDraftListings(productId),
     enabled: Boolean(productId),
     // Listing status is shown as "unavailable" with an explicit Try again
     // when this fails; silent retries would delay that truth and hide the

@@ -10,6 +10,29 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - WooCommerce publishes that succeeded were shown as failed
+
+- **Symptom (production, 1,116 publishes):** median 18.9 s, 95th percentile
+  30.0 s, longest 140 s. The browser gave up at 30 s and nginx at 60 s, so 218
+  publishes (one in five) looked failed although the server usually finished
+  them.
+- **Fix:** the browser waits 200 s and nginx 180 s, for this one call and
+  route only. When there is still no answer, the editor reads the listing
+  back: a first publish whose listing has appeared is shown as published; an
+  outcome that cannot be established is shown as a neutral "could not
+  confirm" notice, not as an error. The request is not repeated
+  automatically.
+- **No backend change and no API change.** The duplicate guards are as they
+  were: the product row lock for the whole publish, and the lookup by listing
+  and then by SKU before anything is created.
+- **Smaller fix on purpose.** The publish still runs inside the request.
+  Moving it to the Celery worker with a polled status needs a job table and
+  migration that nothing existing provides; the reasoning is in
+  `docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md`.
+- **Limits:** Cloudflare, in front of nginx, has its own timeout (100 s on
+  most plans, not checked), so a longer publish still loses its answer and is
+  read back instead. A republish cannot be confirmed from the listing at all.
+
 ### Changed - imported products are no longer resynced from AliExpress on a schedule (owner decision 2026-12-22)
 
 - **Why:** "once imported, done; only check when the user asks." The

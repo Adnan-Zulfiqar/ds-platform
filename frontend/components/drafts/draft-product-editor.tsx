@@ -48,6 +48,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatDateTime, formatMoney } from "@/lib/utils";
 import { ApiError } from "@/lib/api-client";
+import { PUBLISH_UNCONFIRMED } from "@/lib/woocommerce-publish";
 import {
   draftKeys,
   fetchDraft,
@@ -202,6 +203,10 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
   const [publishError, setPublishError] = useState<string | null>(null);
   const [publishPending, setPublishPending] = useState(false);
   const [publishOk, setPublishOk] = useState<string | null>(null);
+  // Neither success nor failure: a slow publish still running, or one whose
+  // outcome could not be established. Kept apart from `publishError` so an
+  // unanswered publish is never shown, or counted, as a failed one.
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
   const [publishResult, setPublishResult] =
     useState<ShopifyPublishResult | null>(null);
   // When `publishResult` arrived. The lifecycle layer lets the response
@@ -855,6 +860,7 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
   async function handlePublish(options: { replaceAiContent?: boolean } = {}) {
     setPublishError(null);
     setPublishOk(null);
+    setPublishNotice(null);
     setPublishResult(null);
     setPublishSaveFailure(null);
     if (!publishStoreId) {
@@ -893,15 +899,20 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
         return;
       }
 
-      const result = await publishDraft(publishChannel, {
-        productId,
-        storeId: publishStoreId,
-        expectedUpdatedAt,
-        ...(options.replaceAiContent && publishChannel === "shopify"
-          ? { replaceAiContent: true }
-          : {}),
-        ...(publishChannel === "woocommerce" && wooAsDraft ? { asDraft: true } : {}),
-      });
+      const result = await publishDraft(
+        publishChannel,
+        {
+          productId,
+          storeId: publishStoreId,
+          expectedUpdatedAt,
+          ...(options.replaceAiContent && publishChannel === "shopify"
+            ? { replaceAiContent: true }
+            : {}),
+          ...(publishChannel === "woocommerce" && wooAsDraft ? { asDraft: true } : {}),
+        },
+        { onProgress: setPublishNotice },
+      );
+      setPublishNotice(null);
       setPublishResult(result);
       setPublishResultAt(Date.now());
       const baseMessage = result.message || "Publish completed.";
@@ -918,6 +929,16 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
       });
       invalidatePublishReadiness(queryClient, productId);
     } catch (err) {
+      if (err instanceof ApiError && err.code === PUBLISH_UNCONFIRMED) {
+        // WooCommerce gave no answer and the listing could not settle it.
+        // Not an error: nothing showed that the publish failed.
+        setPublishNotice(err.message);
+        void queryClient.invalidateQueries({ queryKey: draftKeys.listings(productId) });
+        void refetch();
+        invalidatePublishReadiness(queryClient, productId);
+        return;
+      }
+      setPublishNotice(null);
       if (err instanceof ApiError && err.status === 409) {
         if (err.code === "shopify_publish_busy") {
           setPublishError(
@@ -1729,6 +1750,7 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
               }}
               publishError={publishError}
               publishOk={publishOk}
+              publishNotice={publishNotice}
               publishPending={publishPending}
               publishResult={publishResult}
               shopify={panelShopifyState}
