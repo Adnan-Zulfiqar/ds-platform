@@ -37,6 +37,10 @@ production release.
   terminated and left all of them live. It is now committed. **This makes
   reuse detection end sessions for real for the first time**, including for a
   browser that lost a refresh response in transit.
+- **Also fixed:** `close_redis_clients()` tried to close a client bound to
+  another, already closed event loop, which raised "Event loop is closed" and
+  left the rest open. It now drops such a client, the rule `get_redis()`
+  already follows.
 - **No schema change.** The rotation record is a Redis key with a 10-second
   expiry. If Redis is unavailable the grace does not apply and reuse is
   handled as before.
