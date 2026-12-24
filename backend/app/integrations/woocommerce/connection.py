@@ -51,6 +51,14 @@ _CURRENCY: Final = re.compile(r"^[A-Z]{3}$")
 #: Track E7 W4b. Order changes the store pushes to DropPilot.
 WEBHOOK_TOPICS: Final = ("order.created", "order.updated")
 WEBHOOK_IDS_SETTING: Final = "woocommerceWebhookIds"
+#: How ``last_error`` starts when it is about webhooks, so a later success
+#: clears that message and no other.
+_WEBHOOK_ERROR_PREFIX: Final = "Live order updates could not be set up"
+#: A store's webhook list is read 100 at a time, at most this many pages. A
+#: store with more webhooks than that is treated as unreadable, not as empty:
+#: registering on top of an unseen list is how duplicates are made.
+_WEBHOOK_LIST_PAGE_SIZE: Final = 100
+_WEBHOOK_LIST_MAX_PAGES: Final = 5
 
 
 def _external_id(site_url: str) -> str:
@@ -216,7 +224,7 @@ class WooCommerceConnectionService(BaseService):
             await self.stores.update(
                 store,
                 last_error=(
-                    "Live order updates could not be set up on this store "
+                    f"{_WEBHOOK_ERROR_PREFIX} on this store "
                     f"({exc.code}). Use Import recent orders instead."
                 ),
             )
@@ -234,6 +242,133 @@ class WooCommerceConnectionService(BaseService):
                 )
             ),
         )
+
+    async def ensure_webhooks(self, store: Store) -> str:
+        """Make an already connected store deliver order webhooks, once.
+
+        Stores connected while no https base was configured have none, and a
+        merchant should not have to reconnect to get them. WooCommerce also
+        switches a webhook off by itself after five failed deliveries. So
+        this reads what the store has and changes only what is wrong, which
+        makes it safe to run on a schedule and to run twice.
+
+        **Which webhooks are ours** is decided by the delivery URL ending in
+        ``/<tenant id>/<store id>``, not by the ids saved here. The ids are
+        lost when a registration succeeds on the store and the transaction
+        that would record it does not commit; the URL is still there on the
+        next run, so that run adopts the webhooks instead of adding a second
+        pair.
+
+        A webhook of ours at another base (the setting changed) is deleted
+        and made again. WooCommerce documents ``delivery_url`` as read-only,
+        so it is not edited in place.
+
+        Returns ``"unchanged"``, ``"registered"``, ``"not_configured"``,
+        ``"not_connected"`` or ``"failed"``. Never raises for a store that
+        refuses: the hourly import that calls this must still run.
+        """
+        if not settings.woocommerce.registers_webhooks:
+            return "not_configured"
+        if not is_usable(store):
+            return "not_connected"
+        raw = json.loads(decrypt(store.encrypted_credentials or ""))
+        existing_secret = str(raw.get("webhook_secret") or "") or None
+        webhook_secret = existing_secret or secrets.token_urlsafe(32)
+        suffix = f"/{store.tenant_id}/{store.id}"
+        delivery_url = f"{settings.woocommerce.webhook_callback_base.rstrip('/')}{suffix}"
+        client = self.client_for(store)
+        changed = False
+        ids: list[int] = []
+        try:
+            async with client.keep_alive():
+                ours = [
+                    hook
+                    for hook in await self._list_webhooks(client)
+                    if str(hook.get("delivery_url") or "").rstrip("/").endswith(suffix)
+                ]
+                kept: set[int] = set()
+                for topic in WEBHOOK_TOPICS:
+                    current = sorted(
+                        (
+                            hook
+                            for hook in ours
+                            if hook.get("topic") == topic
+                            and str(hook.get("delivery_url") or "").rstrip("/") == delivery_url
+                        ),
+                        key=lambda hook: int(hook["id"]),
+                    )
+                    if not current:
+                        created = await client.post(
+                            "/webhooks",
+                            {
+                                "name": f"DropPilot {topic}",
+                                "topic": topic,
+                                "delivery_url": delivery_url,
+                                "secret": webhook_secret,
+                                "status": "active",
+                            },
+                        )
+                        if isinstance(created, dict) and isinstance(created.get("id"), int):
+                            ids.append(created["id"])
+                        changed = True
+                        continue
+                    keep = int(current[0]["id"])
+                    kept.add(keep)
+                    ids.append(keep)
+                    # No saved secret means the store holds one this side
+                    # never recorded, so every delivery would be refused.
+                    if current[0].get("status") != "active" or existing_secret is None:
+                        await client.put(
+                            f"/webhooks/{keep}", {"status": "active", "secret": webhook_secret}
+                        )
+                        changed = True
+                for hook in ours:
+                    if int(hook["id"]) not in kept:
+                        await client.delete(f"/webhooks/{int(hook['id'])}", {"force": "true"})
+                        changed = True
+        except WooCommerceError as exc:
+            logger.warning(
+                "woocommerce_webhook_registration_failed", store_id=str(store.id), code=exc.code
+            )
+            await self.stores.update(
+                store,
+                last_error=(
+                    f"{_WEBHOOK_ERROR_PREFIX} on this store "
+                    f"({exc.code}). Orders are still imported every hour."
+                ),
+            )
+            return "failed"
+
+        values: dict[str, Any] = {}
+        if sorted((store.settings or {}).get(WEBHOOK_IDS_SETTING) or []) != sorted(ids):
+            values["settings"] = {**(store.settings or {}), WEBHOOK_IDS_SETTING: sorted(ids)}
+        if existing_secret is None:
+            values["encrypted_credentials"] = encrypt(
+                json.dumps({**raw, "webhook_secret": webhook_secret})
+            )
+        if (store.last_error or "").startswith(_WEBHOOK_ERROR_PREFIX):
+            values["last_error"] = None
+        if values:
+            await self.stores.update(store, **values)
+        if changed:
+            logger.info("woocommerce_webhooks_registered", store_id=str(store.id))
+        return "registered" if changed else "unchanged"
+
+    @staticmethod
+    async def _list_webhooks(client: WooCommerceClient) -> list[dict[str, Any]]:
+        hooks: list[dict[str, Any]] = []
+        for page in range(1, _WEBHOOK_LIST_MAX_PAGES + 1):
+            batch = await client.get(
+                "/webhooks", {"per_page": str(_WEBHOOK_LIST_PAGE_SIZE), "page": str(page)}
+            )
+            if not isinstance(batch, list):
+                raise WooCommerceError("The store did not list its webhooks.")
+            hooks.extend(
+                hook for hook in batch if isinstance(hook, dict) and isinstance(hook.get("id"), int)
+            )
+            if len(batch) < _WEBHOOK_LIST_PAGE_SIZE:
+                return hooks
+        raise WooCommerceError("The store has too many webhooks to check.")
 
     async def _remove_webhooks(self, store: Store, client: WooCommerceClient) -> None:
         """Best effort: delete the webhooks a previous connection registered,

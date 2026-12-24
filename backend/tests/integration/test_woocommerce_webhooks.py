@@ -37,9 +37,18 @@ class HookingFakeWoo(OrderingFakeWoo):
         super().__init__()
         self.webhooks: dict[int, dict[str, Any]] = {}
         self.deleted: list[int] = []
+        self.created: list[int] = []
+        self.updated: list[int] = []
+        #: Every request the store received, and hosts that do not answer.
+        self.requests: list[httpx.Request] = []
+        self.down_hosts: set[str] = set()
         self.refuse_webhooks = False
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        host = request.headers["host"]
+        self.requests.append(request)
+        if host in self.down_hosts:
+            raise httpx.ConnectError("connection refused", request=request)
         path = request.url.path.removeprefix("/wp-json/wc/v3")
         if path == "/webhooks" and request.method == "POST":
             if self.refuse_webhooks:
@@ -47,8 +56,25 @@ class HookingFakeWoo(OrderingFakeWoo):
                     403, json={"code": "woocommerce_rest_cannot_create", "message": "No."}
                 )
             hook_id = 900 + len(self.webhooks) + len(self.deleted)
-            self.webhooks[hook_id] = json.loads(request.content)
+            self.webhooks[hook_id] = {"id": hook_id, **json.loads(request.content)}
+            self.created.append(hook_id)
             return httpx.Response(201, json={"id": hook_id})
+        if path == "/webhooks" and request.method == "GET":
+            if self.refuse_webhooks:
+                return httpx.Response(
+                    403, json={"code": "woocommerce_rest_cannot_view", "message": "No."}
+                )
+            # As WooCommerce does, the list never returns the secret.
+            listed = [
+                {k: v for k, v in hook.items() if k != "secret"} for hook in self.webhooks.values()
+            ]
+            page, size = int(request.url.params["page"]), int(request.url.params["per_page"])
+            return httpx.Response(200, json=listed[(page - 1) * size : page * size])
+        if path.startswith("/webhooks/") and request.method == "PUT":
+            hook_id = int(path.rsplit("/", 1)[1])
+            self.webhooks[hook_id].update(json.loads(request.content))
+            self.updated.append(hook_id)
+            return httpx.Response(200, json={"id": hook_id})
         if path.startswith("/webhooks/") and request.method == "DELETE":
             hook_id = int(path.rsplit("/", 1)[1])
             self.webhooks.pop(hook_id, None)
