@@ -11,17 +11,38 @@ service-level test would miss.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.redis import RedisPurpose, get_redis
+from app.models.refresh_token import RefreshToken
 from tests.integration.conftest import STRONG_PASSWORD, registration_payload
 
 pytestmark = pytest.mark.integration
 
 REFRESH_COOKIE = settings.security.refresh_cookie_name
+
+
+@pytest.fixture
+async def redis_available() -> None:
+    """Skip when Redis is unreachable.
+
+    The rotation grace keeps its record in Redis and, by design, behaves as if
+    it were switched off without it. A test of the grace itself therefore says
+    nothing on a machine with no Redis; the refusals are covered without Redis
+    in `tests/unit/test_refresh_rotation_grace.py`.
+    """
+    try:
+        await get_redis(RedisPurpose.SESSION).ping()
+    except (RedisError, OSError):
+        pytest.skip("Redis is not reachable; the rotation grace cannot be exercised.")
 
 
 async def register(client: AsyncClient, **overrides: Any) -> dict[str, Any]:
@@ -199,6 +220,25 @@ class TestProtectedAccess:
         assert payload["roles"] == ["owner"]
 
 
+async def age_rotations(db_session: AsyncSession, *, seconds: int = 60) -> None:
+    """Move every rotation in this test's transaction into the past.
+
+    A consumed token is tolerated for a few seconds (the rotation grace), so a
+    test about reuse has to present it after that window. Backdating the row is
+    what a real wait would do, without the wait.
+    """
+    # Through the loaded rows rather than a bulk UPDATE: the request handlers
+    # share this session, and a bulk statement would leave its identity map
+    # holding the old timestamps.
+    rows = await db_session.scalars(
+        select(RefreshToken).where(RefreshToken.revoked_at.is_not(None))
+    )
+    for row in rows:
+        assert row.revoked_at is not None
+        row.revoked_at -= timedelta(seconds=seconds)
+    await db_session.flush()
+
+
 class TestTokenRotation:
     async def test_refresh_issues_a_new_access_token(self, client: AsyncClient) -> None:
         await register(client)
@@ -218,7 +258,9 @@ class TestTokenRotation:
         assert rotated is not None
         assert rotated != original
 
-    async def test_reusing_a_consumed_token_is_rejected(self, client: AsyncClient) -> None:
+    async def test_reusing_a_consumed_token_is_rejected(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
         """Rotation must invalidate the token it consumed.
 
         Cookies are cleared before the replay so the stolen value in the body is
@@ -230,12 +272,15 @@ class TestTokenRotation:
         stolen = client.cookies.get(REFRESH_COOKIE)
 
         await client.post("/api/v1/auth/refresh", json={})
+        await age_rotations(db_session)
 
         client.cookies.clear()
         replay = await client.post("/api/v1/auth/refresh", json={"refreshToken": stolen})
         assert replay.status_code == 401
 
-    async def test_reuse_terminates_every_session(self, client: AsyncClient) -> None:
+    async def test_reuse_terminates_every_session(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
         """Reuse means two parties hold the token, and we cannot tell which is
         which. The safe response is to end every session and make both sign in
         again.
@@ -245,6 +290,7 @@ class TestTokenRotation:
 
         await client.post("/api/v1/auth/refresh", json={})
         rotated = client.cookies.get(REFRESH_COOKIE)
+        await age_rotations(db_session)
 
         # The attacker replays the captured token, tripping detection.
         client.cookies.clear()
@@ -253,6 +299,47 @@ class TestTokenRotation:
         # The legitimate client's freshly rotated token is now dead too.
         legitimate = await client.post("/api/v1/auth/refresh", json={"refreshToken": rotated})
         assert legitimate.status_code == 401
+
+    async def test_a_second_tab_refreshing_at_the_same_moment_keeps_the_session(
+        self, client: AsyncClient, redis_available: None
+    ) -> None:
+        """Two tabs share the cookie; the slower one presents a consumed token.
+
+        It gets an access token, the cookie the faster tab received is left
+        alone, and that cookie still works afterwards.
+        """
+        await register(client)
+        shared = client.cookies.get(REFRESH_COOKIE)
+        assert shared is not None
+
+        first_tab = await client.post("/api/v1/auth/refresh", json={})
+        rotated = client.cookies.get(REFRESH_COOKIE)
+        assert first_tab.status_code == 200
+
+        client.cookies.set(REFRESH_COOKIE, shared, path="/api/v1/auth")
+        second_tab = await client.post("/api/v1/auth/refresh", json={})
+
+        assert second_tab.status_code == 200, second_tab.text
+        assert second_tab.json()["tokens"]["accessToken"]
+        assert second_tab.json()["tokens"]["refreshToken"] is None
+        assert "set-cookie" not in second_tab.headers
+
+        client.cookies.clear()
+        still_live = await client.post("/api/v1/auth/refresh", json={"refreshToken": rotated})
+        assert still_live.status_code == 200
+
+    async def test_the_grace_does_not_revive_a_session_signed_out_after_rotation(
+        self, client: AsyncClient, redis_available: None
+    ) -> None:
+        await register(client)
+        consumed = client.cookies.get(REFRESH_COOKIE)
+
+        await client.post("/api/v1/auth/refresh", json={})
+        assert (await client.post("/api/v1/auth/logout", json={})).status_code == 200
+
+        client.cookies.clear()
+        replay = await client.post("/api/v1/auth/refresh", json={"refreshToken": consumed})
+        assert replay.status_code == 401
 
     async def test_access_token_cannot_be_used_to_refresh(self, client: AsyncClient) -> None:
         body = await register(client)

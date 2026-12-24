@@ -14,14 +14,16 @@ both are easy to omit and neither fails visibly when omitted:
 
 * **Refresh token rotation with reuse detection.** Each refresh consumes the
   presented token and issues a new one. Presenting an already-consumed token
-  means it was captured, so every session for that user is terminated.
+  means it was captured, so every session for that user is terminated. The one
+  exception is a token consumed seconds ago whose replacement is still live:
+  that is a second browser tab, and it receives an access token only.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,10 +54,11 @@ from app.core.tokens import (
     create_refresh_token,
     decode_token,
 )
+from app.models.refresh_token import RefreshToken
 from app.models.role import RoleName
 from app.models.tenant import Tenant, TenantStatus
 from app.models.user import User
-from app.repositories.refresh_token import RefreshTokenRepository
+from app.repositories.refresh_token import RefreshTokenRepository, hash_token
 from app.repositories.role import RoleRepository
 from app.repositories.tenant import TenantRepository
 from app.repositories.user import (
@@ -65,15 +68,21 @@ from app.repositories.user import (
 )
 from app.services.base import BaseService
 from app.services.login_throttle import LoginThrottle
+from app.services.refresh_grace import RotationGraceStore
 from app.utils.strings import slugify
 
 
 @dataclass(frozen=True, slots=True)
 class TokenPair:
-    """A freshly issued access and refresh token."""
+    """A freshly issued access and refresh token.
+
+    ``refresh_token`` is ``None`` in exactly one case: a refresh answered under
+    the rotation grace, where the session's current refresh token was issued to
+    the request that won the race and this one receives an access token only.
+    """
 
     access_token: str
-    refresh_token: str
+    refresh_token: str | None
     access_expires_at: datetime
     refresh_expires_at: datetime
     # The OAuth 2 token *type* label, not a secret — hence the suppression.
@@ -155,6 +164,7 @@ class AuthService(BaseService):
         self.refresh_tokens = RefreshTokenRepository(session)
         self.auth_users = AuthenticationUserRepository(session)
         self.throttle = LoginThrottle()
+        self.rotation_grace = RotationGraceStore()
 
     # -- Registration -------------------------------------------------------
 
@@ -485,9 +495,21 @@ class AuthService(BaseService):
         user is terminated and both must sign in again. Locking the real user
         out briefly is a far better outcome than leaving an attacker with a
         live session.
+
+        **Rotation grace.** One reuse is not theft: two tabs share the cookie,
+        both renew at once, and the slower one presents the token the faster
+        one just consumed. That request is answered with an access token and
+        *no* refresh token (see ``_successor_within_grace`` for the conditions).
+        Issuing a second refresh token there would be simpler for clients, but
+        it would let whoever holds a captured token turn it into a session of
+        their own by replaying it within the window, with nothing ever
+        detecting it. As it stands a replay inside the window yields one
+        access token and no way to renew it.
         """
         claims = decode_token(refresh_token, expected_type=TokenType.REFRESH)
-        record = await self.refresh_tokens.get_by_token(refresh_token)
+        # Locked, so a second request presenting the same token waits for this
+        # one to commit and then sees the token as consumed.
+        record = await self.refresh_tokens.get_by_token(refresh_token, for_update=True)
 
         if record is None:
             # Correctly signed and unexpired, but no stored record. Either it
@@ -496,15 +518,20 @@ class AuthService(BaseService):
             self.logger.warning("refresh_token_not_recognised", jti=claims.jti)
             raise InvalidCredentialsError("The session is no longer valid. Please sign in again.")
 
+        successor: RefreshToken | None = None
         if record.is_revoked:
-            revoked_count = await self.refresh_tokens.revoke_all_for_user(record.user_id)
-            self.logger.error(
-                "refresh_token_reuse_detected",
-                user_id=str(record.user_id),
-                jti=claims.jti,
-                sessions_terminated=revoked_count,
-            )
-            raise InvalidCredentialsError("The session is no longer valid. Please sign in again.")
+            successor = await self._successor_within_grace(record)
+            if successor is None:
+                revoked_count = await self.refresh_tokens.revoke_all_for_user(record.user_id)
+                self.logger.error(
+                    "refresh_token_reuse_detected",
+                    user_id=str(record.user_id),
+                    jti=claims.jti,
+                    sessions_terminated=revoked_count,
+                )
+                raise InvalidCredentialsError(
+                    "The session is no longer valid. Please sign in again."
+                )
 
         if record.is_expired():
             raise InvalidCredentialsError("The session has expired. Please sign in again.")
@@ -519,22 +546,76 @@ class AuthService(BaseService):
             await self.refresh_tokens.revoke_all_for_user(user.id)
             raise InvalidCredentialsError("The session is no longer valid. Please sign in again.")
 
-        # Consume the old token before issuing the new one. If anything below
-        # fails the transaction rolls back and the old token stays live, so a
-        # failed refresh cannot strand a client with no usable session.
-        record.revoke()
-
         set_tenant_id(tenant.id)
         # Roles are re-read rather than copied from the old token, so a role
         # change takes effect at the next refresh instead of persisting for the
         # full refresh-token lifetime.
         role_names = await self.roles.list_role_names_for_user(user.id)
 
+        if successor is not None:
+            access = self._mint_access_token(user=user, roles=role_names)
+            tokens = TokenPair(
+                access_token=access.token,
+                refresh_token=None,
+                access_expires_at=access.expires_at,
+                refresh_expires_at=successor.expires_at,
+            )
+            self._bind_principal(user=user, roles=role_names)
+            # Logged at warning, not info: a single user producing these in
+            # volume is what a replayed token looks like from here.
+            self.logger.warning(
+                "refresh_token_reuse_within_grace", user_id=str(user.id), jti=claims.jti
+            )
+            return AuthResult(user=user, tenant=tenant, roles=role_names, tokens=tokens)
+
+        # Consume the old token before issuing the new one. If anything below
+        # fails the transaction rolls back and the old token stays live, so a
+        # failed refresh cannot strand a client with no usable session.
+        record.revoke()
+
         tokens = await self._issue_tokens(user=user, roles=role_names)
         self._bind_principal(user=user, roles=role_names)
 
+        if tokens.refresh_token is not None:
+            await self.rotation_grace.remember(
+                consumed_hash=record.token_hash,
+                successor_hash=hash_token(tokens.refresh_token),
+                ttl_seconds=settings.security.refresh_reuse_grace_seconds,
+            )
+
         self.logger.info("token_refreshed", user_id=str(user.id))
         return AuthResult(user=user, tenant=tenant, roles=role_names, tokens=tokens)
+
+    async def _successor_within_grace(self, record: RefreshToken) -> RefreshToken | None:
+        """The live token that replaced ``record``, if grace applies; else ``None``.
+
+        ``None`` means "treat as reuse". Every condition must hold, and each
+        closes a specific hole:
+
+        * the allowance is switched on;
+        * the token was consumed within the window, by the database row's own
+          timestamp, so a Redis key that outlived its expiry grants nothing;
+        * it was consumed by a *rotation*. A token revoked by sign-out or by
+          "sign out everywhere" has no rotation record and never qualifies;
+        * the token that replaced it is still usable and belongs to the same
+          user. Signing out, changing the password or a detected theft revokes
+          the replacement, which closes the window at once, so grace cannot
+          bring a session back after it was ended.
+        """
+        grace_seconds = settings.security.refresh_reuse_grace_seconds
+        if grace_seconds <= 0 or record.revoked_at is None:
+            return None
+        if datetime.now(UTC) - record.revoked_at > timedelta(seconds=grace_seconds):
+            return None
+
+        successor_hash = await self.rotation_grace.successor_of(record.token_hash)
+        if successor_hash is None:
+            return None
+
+        successor = await self.refresh_tokens.get_by_hash(successor_hash)
+        if successor is None or successor.user_id != record.user_id or not successor.is_usable():
+            return None
+        return successor
 
     # -- Sign-out -----------------------------------------------------------
 
@@ -570,12 +651,7 @@ class AuthService(BaseService):
 
     async def _issue_tokens(self, *, user: User, roles: frozenset[str]) -> TokenPair:
         """Mint an access and refresh token pair and persist the refresh record."""
-        access: IssuedToken = create_access_token(
-            user_id=user.id,
-            tenant_id=user.tenant_id,
-            roles=tuple(sorted(roles)),
-            is_verified=user.is_verified,
-        )
+        access = self._mint_access_token(user=user, roles=roles)
         # Each token carries a fresh random `jti`, so two refresh tokens issued
         # in the same second for the same user are distinct and their hashes
         # cannot collide on the unique constraint.
@@ -592,6 +668,15 @@ class AuthService(BaseService):
             refresh_token=refresh.token,
             access_expires_at=access.expires_at,
             refresh_expires_at=refresh.expires_at,
+        )
+
+    @staticmethod
+    def _mint_access_token(*, user: User, roles: frozenset[str]) -> IssuedToken:
+        return create_access_token(
+            user_id=user.id,
+            tenant_id=user.tenant_id,
+            roles=tuple(sorted(roles)),
+            is_verified=user.is_verified,
         )
 
     @staticmethod

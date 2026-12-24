@@ -34,7 +34,13 @@ import type {
  *   entry.
  */
 
-type SessionStatus = "loading" | "authenticated" | "unauthenticated";
+/**
+ * `unavailable` is not `unauthenticated`. It means the server could not be
+ * asked whether the refresh cookie is still good (a 5xx, a timeout, no
+ * network), so nothing is known about the session. Consumers must not send
+ * the visitor to the login page for it; `retrySession` asks again.
+ */
+type SessionStatus = "loading" | "authenticated" | "unauthenticated" | "unavailable";
 
 interface AuthContextValue {
   status: SessionStatus;
@@ -44,6 +50,8 @@ interface AuthContextValue {
   acceptInvitation: (payload: authApi.AcceptInvitationPayload) => Promise<void>;
   logout: () => Promise<void>;
   refreshIdentity: () => Promise<void>;
+  /** Ask again after `unavailable`. */
+  retrySession: () => void;
   hasRole: (role: RoleName) => boolean;
 }
 
@@ -66,33 +74,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    * Rendering the signed-out UI while this is in flight would flash the login
    * page at an already-authenticated user on every refresh.
    */
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+
   useEffect(() => {
     let cancelled = false;
 
     void (async () => {
-      const restored = await authApi.restoreSession();
+      const outcome = await authApi.restoreSession();
       if (cancelled) return;
 
-      if (restored) {
-        setIdentity(restored.identity);
+      if (outcome.kind === "refreshed") {
+        setIdentity(outcome.response.identity);
         setStatus("authenticated");
-      } else {
+      } else if (outcome.kind === "rejected") {
         setStatus("unauthenticated");
+      } else {
+        setStatus("unavailable");
       }
     })();
 
     return () => {
       cancelled = true;
     };
+  }, [restoreAttempt]);
+
+  const retrySession = useCallback(() => {
+    setStatus("loading");
+    setRestoreAttempt((attempt) => attempt + 1);
   }, []);
 
   /**
    * React to the token being cleared elsewhere.
    *
-   * The API client clears it when a refresh fails mid-session — an expired or
-   * revoked refresh token, or a session terminated by reuse detection. Without
-   * this subscription the UI would keep rendering as though signed in while
-   * every request failed.
+   * The API client clears it when the server refuses a refresh mid-session — an
+   * expired or revoked refresh token, or a session terminated by reuse
+   * detection. Without this subscription the UI would keep rendering as though
+   * signed in while every request failed. A refresh that merely could not
+   * reach the server does not clear it, so an outage never lands here.
    */
   useEffect(() => {
     return onTokenCleared(() => {
@@ -181,9 +199,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       acceptInvitation,
       logout,
       refreshIdentity,
+      retrySession,
       hasRole,
     }),
-    [status, identity, login, register, acceptInvitation, logout, refreshIdentity, hasRole],
+    [
+      status,
+      identity,
+      login,
+      register,
+      acceptInvitation,
+      logout,
+      refreshIdentity,
+      retrySession,
+      hasRole,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

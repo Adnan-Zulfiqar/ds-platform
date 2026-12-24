@@ -1,9 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import axios from "axios";
 
-import { apiClient } from "@/lib/api-client";
+import { apiClient, refreshSession } from "@/lib/api-client";
+import type { RefreshOutcome } from "@/lib/auth/session-refresh";
 import { setAccessToken } from "@/lib/auth/token-store";
-import { env } from "@/lib/env";
 import { legalAcceptance } from "@/lib/legal";
 import type {
   AuthenticatedIdentity,
@@ -100,25 +99,21 @@ export async function requestEmailVerification(): Promise<string> {
  * Exchange the httpOnly refresh cookie for a new access token.
  *
  * Called once when the app boots, because the access token lives only in memory
- * and is lost on reload. A bare axios call rather than `apiClient` so that a
- * failure here — the ordinary case for a signed-out visitor — does not trip the
- * client's own refresh interceptor.
+ * and is lost on reload. It shares the API client's renewal path, so a request
+ * that fails with 401 during boot joins this exchange instead of starting a
+ * second one.
  *
- * Returns `null` when there is no usable session, which is not an error: it is
- * simply how an anonymous visitor looks.
+ * Three outcomes, and the caller must tell them apart:
+ *
+ * * `refreshed`: signed in.
+ * * `rejected`: no usable session. Not an error; it is simply how an anonymous
+ *   visitor looks.
+ * * `unavailable`: the server could not be asked. Whether the visitor is
+ *   signed in is unknown, so they must not be shown the login page as though
+ *   they had been signed out.
  */
-export async function restoreSession(): Promise<AuthResponse | null> {
-  try {
-    const { data } = await axios.post<AuthResponse>(
-      `${env.NEXT_PUBLIC_API_URL}/api/v1/auth/refresh`,
-      {},
-      { withCredentials: true, timeout: env.NEXT_PUBLIC_API_TIMEOUT_MS },
-    );
-    setAccessToken(data.tokens.accessToken, data.tokens.expiresIn);
-    return data;
-  } catch {
-    return null;
-  }
+export function restoreSession(): Promise<RefreshOutcome> {
+  return refreshSession();
 }
 
 /**

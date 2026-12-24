@@ -97,7 +97,12 @@ def _client_ip(request: Request) -> str | None:
     return resolve_client_ip(request)
 
 
-def _set_refresh_cookie(response: Response, token: str, max_age_seconds: int) -> None:
+def _set_refresh_cookie(response: Response, token: str | None, max_age_seconds: int) -> None:
+    # No token means a refresh answered under the rotation grace: the browser
+    # already holds (or is about to receive) the session's current cookie from
+    # the request that won the race, and it must be left alone.
+    if token is None:
+        return
     response.set_cookie(
         key=settings.security.refresh_cookie_name,
         value=token,
@@ -343,7 +348,8 @@ async def refresh(
 
     The presented token is consumed. Presenting an already-consumed token is
     treated as theft and terminates every session for that user — see
-    ``AuthService.refresh``.
+    ``AuthService.refresh``. A token consumed seconds ago by a parallel request
+    is the exception: it gets an access token and no new refresh token.
     """
     # Cookie first: a browser client always has one, and preferring it means a
     # stale value in a request body cannot override the live session.

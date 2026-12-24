@@ -116,7 +116,65 @@ again.
 
 Briefly locking out the real user is a far better outcome than leaving an
 attacker with a live session. Covered by
-`tests/integration/test_auth_flows.py::TestTokenRotation`.
+`tests/integration/test_auth_flows.py::TestTokenRotation` and
+`tests/unit/test_refresh_rotation_grace.py`.
+
+### Rotation grace
+
+Two browser tabs share one refresh cookie. When both renew at the same moment,
+the slower one presents the token the faster one consumed a moment earlier.
+That is reuse by the rule above, and it is not theft (production, 2026-12-23,
+twice).
+
+A consumed token is therefore tolerated when **all** of these hold:
+
+| Condition | What it closes |
+|---|---|
+| It was consumed at most `SECURITY_REFRESH_REUSE_GRACE_SECONDS` ago (default 10, maximum 30, 0 turns the grace off), by the row's own `revoked_at` | The window cannot be stretched by a cache entry that outlived its expiry |
+| It was consumed by a **rotation**; the rotation is recorded in Redis (`auth:rotated:<fingerprint>`) for the length of the window | A token revoked by sign-out or "sign out everywhere" has no such record and is never tolerated |
+| The token that replaced it is still live and belongs to the same user | Signing out, changing the password or a detected theft revokes the replacement, which closes the window at once: grace cannot bring an ended session back |
+| The user and the workspace are still active | Same checks as an ordinary refresh |
+
+A tolerated request receives **an access token and no refresh token**. The
+cookie is not touched and no new session row is written. The request that won
+the race already carries the session forward.
+
+**The trade-off, stated plainly.** Before this, a captured refresh token
+replayed at any time after its legitimate use ended every session. Now a
+replay that lands within the window of the legitimate rotation is not detected
+and yields one access token, good for at most the access lifetime (15 minutes)
+and not renewable. That is the whole cost. It was chosen over the simpler
+design, issuing a full new pair to the second request, because that design
+lets a thief who replays within the window walk away with a session of their
+own that nothing ever detects. Two further consequences:
+
+- If a thief uses the captured token *first*, the legitimate browser is the
+  one tolerated. It gets an access token but its cookie is now stale, so its
+  next renewal falls outside the window and is detected. Detection is delayed
+  by up to one access lifetime, not lost.
+- Only the token one step back is tolerated. After A → B → C, presenting A is
+  reuse even inside the window.
+
+**Requests presenting the same token are decided one at a time.** The refresh
+locks the token row (`SELECT ... FOR UPDATE`), so a second request waits for
+the first to commit and then sees the token as consumed. Without the lock both
+read it as live and both rotated it, leaving one browser with two sessions.
+
+**Redis.** The rotation record lives in Redis to avoid a schema change. If
+Redis is unavailable, flushed, or the record cannot be written, the grace does
+not apply and reuse is handled as theft, exactly as before it existed.
+
+**Known gap.** A browser whose refresh response was lost on the way back holds
+a consumed token and no replacement. Its next renewal is outside the window
+and ends every session. The grace does not help there; fixing it means
+re-issuing a refresh token to a consumed one, which is the wider design
+rejected above.
+
+**Not verified.** The decision is covered without a database in
+`tests/unit/test_refresh_rotation_grace.py`, and through the HTTP API in
+`tests/integration/test_auth_flows.py`. Neither runs two real transactions
+against each other, so the row lock's ordering under true concurrency is
+argued from PostgreSQL's semantics, not demonstrated by a test.
 
 ### Why the stored hash is SHA-256, not Argon2
 
@@ -238,7 +296,34 @@ rest would present a consumed one, which the server correctly treats as theft
 and responds to by terminating every session.
 
 **Omitting the single-flight guard does not merely waste requests: it signs the
-user out.** `lib/api-client.ts` holds one shared in-flight promise.
+user out.** `lib/auth/session-refresh.ts` holds one shared in-flight promise per
+tab; the boot-time restore and the 401 interceptor both go through it.
+
+### Refresh across tabs
+
+The single-flight promise is per tab, and every tab shares the cookie. Tabs
+take turns through the Web Locks API (`navigator.locks`, lock name
+`droppilot:session-refresh`), so the second tab sends the cookie the first one
+just received and the server sees an ordinary rotation. Where Web Locks is
+missing or refuses, the refresh runs unlocked and the server's rotation grace
+covers the collision. The lock is held for one HTTP call, bounded by the
+client timeout.
+
+### What ends a session in the browser
+
+Only the server's refusal: **a 401 or 403 from `/auth/refresh`**. A 5xx, a
+429, a timeout or no network says nothing about the session, so the access
+token in memory is kept and the user is told the service is temporarily
+unavailable:
+
+- mid-session, the request that needed the renewal fails with code
+  `service_unavailable` (retryable) instead of the original 401;
+- on boot, the provider's status is `unavailable`, and `AuthGuard` shows a
+  "Temporarily unavailable" panel with **Try again** instead of redirecting to
+  the sign-in page.
+
+Before 2026-12-24 every failed refresh, whatever the cause, cleared the token
+and showed the sign-in page.
 
 ### Route protection is a UX gate, not a security boundary
 
@@ -262,6 +347,7 @@ throws authenticated users out on every page refresh.
 | Stateless access tokens | No database read per request | Cannot revoke before expiry (bounded to 15 min) |
 | Roles in token claims | No query for authorization | Role changes lag by up to one access lifetime |
 | Refresh rotation + reuse detection | Captured tokens have a short useful life | A genuine client bug can log a user out |
+| Rotation grace (10 s, access token only) | Two tabs renewing together no longer end every session | A captured token replayed within 10 s of its legitimate use is not detected and yields one access token (15 min, not renewable) |
 | Uniform login failure message | No account enumeration | Users get less specific feedback |
 | Login throttle fails open on Redis outage | An infrastructure failure does not lock out every customer | No throttling while Redis is down — needs its own alerting |
 | httpOnly refresh cookie | XSS cannot steal the long-lived credential | Requires CORS credentials and careful cookie attributes |

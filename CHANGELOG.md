@@ -10,6 +10,35 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - two tabs refreshing at the same moment signed the user out
+
+- **Symptom (production, 2026-12-23, twice):** `refresh_token_reuse_detected`
+  with 10 sessions each time, for a user who had the app open in two tabs.
+- **Cause:** every tab shares the refresh cookie. The slower of two
+  simultaneous renewals presented the token the faster one had just consumed,
+  and any reuse of a consumed token was treated as theft.
+- **Fix, server:** a token consumed by a rotation at most 10 seconds ago,
+  whose replacement is still live, is answered with an access token and no
+  refresh token (`SECURITY_REFRESH_REUSE_GRACE_SECONDS`, 0 disables, maximum
+  30). The refresh also locks the token row, so two requests presenting the
+  same token are decided one after the other.
+- **Fix, browser:** tabs take turns renewing through the Web Locks API, with
+  the server grace as the fallback. A session is ended only by a 401 or 403
+  from `/auth/refresh`; on a 5xx, a timeout or no network the user stays
+  signed in and sees "temporarily unavailable" with a retry, not the sign-in
+  page.
+- **Security trade-off:** a captured refresh token replayed within 10 seconds
+  of its legitimate use is no longer detected. It yields one access token
+  (15 minutes, not renewable) and no session. Reuse outside the window, of a
+  signed-out token, or after the replacement was revoked, still ends every
+  session. Detail: `docs/Authentication.md`, "Rotation grace".
+- **No schema change.** The rotation record is a Redis key with a 10-second
+  expiry. If Redis is unavailable the grace does not apply and reuse is
+  handled as before.
+- **Not verified:** the integration tests were not run on the development PC
+  (its database user cannot create the test database); the row lock has no
+  test with two real transactions.
+
 ### Changed - imported products are no longer resynced from AliExpress on a schedule (owner decision 2026-12-22)
 
 - **Why:** "once imported, done; only check when the user asks." The
