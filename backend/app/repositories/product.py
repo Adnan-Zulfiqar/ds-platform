@@ -15,6 +15,7 @@ from typing import Any, Literal
 from sqlalchemy import ColumnElement, Exists, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import raiseload
 
 from app.core.context import require_tenant_id
 from app.core.exceptions import NotFoundError, ShopifyPublishBusyError
@@ -133,8 +134,23 @@ class ProductRepository(TenantScopedRepository[Product]):
         legitimately zero for a single-SKU listing. There is nothing here for
         a failed import to be inaccurate about — a failure never creates a
         ``Product`` row, so it never reaches this query at all.
+
+        **The rows come without their variants and images.** Both
+        relationships are ``lazy="selectin"`` on the model, so by default
+        every list page also read, and built objects for, every variant and
+        image of the products on it, which no list response carries (the
+        count above is all a list shows). On production data, 2026-12-22, a
+        page of 25 drafts loaded 111 variants and 150 images in two extra
+        queries. ``raiseload`` rather than ``noload``: code that later reads
+        ``product.variants`` from a list row gets an error naming the
+        attribute, not an empty list that looks like a product without
+        variants. Use ``get_by_id`` for a product with its children.
         """
-        query = self._base_query().where(self._publication_predicate(publication))
+        query = (
+            self._base_query()
+            .where(self._publication_predicate(publication))
+            .options(raiseload(Product.variants), raiseload(Product.images))
+        )
         query = self._apply_search(query, params)
 
         count_query = select(func.count()).select_from(query.subquery())
