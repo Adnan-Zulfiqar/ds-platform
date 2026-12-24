@@ -10,6 +10,24 @@ production release.
 
 ## [Unreleased]
 
+### Changed - Drafts and Products lists no longer load every variant and image
+
+- **Measured first (production data, read-only, 2026-12-22).** A page of the
+  Drafts or Products list ran four queries: the count, the page, and one
+  each for every variant and every image of the products on it. 25 drafts
+  brought 111 variants and 150 images; 100 products brought 368 and 593. No
+  list response carries them; a row shows a variant count, which the page
+  query already returns.
+- **Change:** the list query asks for the products alone. Two queries a page.
+- **After, same script, same data, best of nine runs in the backend
+  container:** 25 drafts 64.9 ms to 19.5 ms; 25 products 33.9 ms to 16.7 ms;
+  100 products 59.4 ms to 30.5 ms. This is the repository call and the
+  response mapping, not a whole HTTP request, and the runs were noisy
+  (medians of 147 ms and 50 ms before, 23 ms and 19 ms after).
+- **Guard:** reading `variants` or `images` from a list row now raises
+  instead of returning an empty list. The detail read is unchanged.
+- **Also affects** the operator's workspace product list, which uses the same
+  query and the same scalar fields.
 ### Changed - imported products are no longer resynced from AliExpress on a schedule (owner decision 2026-12-22)
 
 - **Why:** "once imported, done; only check when the user asks." The
@@ -79,6 +97,21 @@ production release.
 - **Not verified:** unit tests only. Not run against a broker, Redis or
   AliExpress, and not deployed. Limitations are listed under "Rate limiting"
   in `docs/ALIEXPRESS_INTEGRATION.md`.
+### Changed - draft editor: the rich-text editor loads when it is needed
+
+- **Measured first (local production build, 2026-12-22).** The draft editor
+  page shipped 971 kB of page JavaScript (297 kB gzipped), more than twice
+  any other merchant page (the Drafts list is 415 kB, 132 kB gzipped). 572 kB
+  of it (170 kB gzipped) was the rich-text editor, which only the
+  Description tab shows; the page opens on Overview.
+- **Change:** the editor is fetched apart from the page: two seconds after
+  the page appears, or when the Description tab is opened, whichever is
+  first. Until it arrives the tab shows the placeholder it already showed
+  while the editor started up.
+- **After:** 529 kB (160 kB gzipped) for the page, same build and method:
+  the chunks named in the route's client manifest, summed.
+- **Not measured:** load time in a browser, or on production. Not run: the
+  Playwright description-editor spec, which needs the whole stack.
 ### Changed - WooCommerce: one connection per publish, one request fewer for a new variable product
 
 - **Measured first (production, 2026-12-22).** A category import spends a
