@@ -143,6 +143,60 @@ order:
 A retry after a lost response therefore adopts the product instead of
 creating a second one.
 
+Two publishes of the same draft at the same moment (a double click, a second
+tab) do not run side by side: the publish holds the product's row lock from
+before the lookup until the listing is written, so the second waits and then
+finds the listing. If it waits more than 30 s it is refused as busy.
+
+## When the store does not answer in time (2026-12-24)
+
+The publish runs inside the web request. Production, 1,116 publishes: median
+18.9 s, 95th percentile 30.0 s, longest 140 s. The browser gave up at 30 s and
+the reverse proxy at 60 s, so 218 publishes (one in five) were shown as failed
+although the server usually finished them.
+
+What changed, all of it outside the publish itself:
+
+- **The browser waits 200 s for this one call** (`lib/woocommerce-publish.ts`).
+  Every other call keeps the general 30 s.
+- **The proxy waits 180 s for this one route** (`nginx/conf.d/default.conf`,
+  a location nested in `/api/`). Every other API route keeps 60 s.
+- **No answer is not reported as a failure.** After a timeout, a dropped
+  connection or a proxy's 502/504/52x, the editor reads the product's
+  listings back:
+  - *First publish:* the server writes the listing row in the transaction
+    that completes the publish, so a row that was absent before and is
+    present now proves it. The editor re-reads every 5 s for 2 minutes and,
+    when the row appears, shows the same result as an answered publish.
+  - *Republish:* the row existed already, and its sync time is also moved by
+    the price-and-stock push a save queues. A changed time would not prove
+    the update, so nothing is claimed.
+  - *Neither confirmed:* a neutral notice says the outcome is unknown, that
+    the product may still appear, and that publishing again is safe. It is
+    not styled or counted as an error.
+- **The request is not sent again automatically.** A repeat is safe (next
+  section), but repeating while WordPress is still working on the first is
+  load the store did not ask for.
+
+Limits of this fix, stated:
+
+- **Cloudflare sits in front of the proxy** and stops waiting on its own
+  schedule (100 s on most plans; the plan in use was not checked). A publish
+  longer than that still loses its answer and goes down the read-back path.
+- **A publish the server did not finish cannot be confirmed**, and the
+  merchant waits the full 2 minutes to be told so.
+- **The API worker is still occupied for the whole publish.** That is the
+  cost of doing it in the request at all.
+
+**The full fix is to run the publish in the Celery worker** and have the
+editor poll a status. It was not done here because nothing existing can carry
+that status: the category import and the pipeline bulk runs each own tables
+shaped for their own work, and a listing row cannot say "first publish in
+progress" (`external_product_id` is required, and every listing row is counted
+and pushed to as a real store product). It needs a job table with its own
+migration, a tenant-scoped repository, the publish errors carried across the
+process boundary, two endpoints and a polling state in the editor.
+
 ## What one publish costs (measured 2026-12-22)
 
 Every request to the store boots WordPress, so the number of requests is
@@ -228,7 +282,20 @@ variant added; a merchant's own variation untouched; a refused variation
 failing the publish and a retry recovering; simple staying simple, simple
 becoming variable, variable staying variable).
 
+The unanswered publish (2026-12-24): `frontend/lib/woocommerce-publish.test.ts`
+(which failures leave the outcome unknown, confirmation from the listing, the
+wording) and two cases in `frontend/tests/e2e/woocommerce-publish.spec.ts` (an
+unanswered first publish confirmed from the listing; an unanswered update
+shown as unconfirmed; one request sent in each). The proxy change was run in
+`nginx:1.27-alpine` against an upstream that answers after 65 s: the publish
+route returned 200, another `/api/` route returned 504 at 60 s, and the
+forwarding headers arrived unchanged.
+
 ## Not verified
+
+**The longer wait on the production path.** Not checked: that the production
+server uses `nginx/conf.d/default.conf` as it is in this repository, and
+Cloudflare's own timeout for the plan in use.
 
 A real WooCommerce store. This is an owner item: connect a test site and
 publish one simple product and one with several variants.
