@@ -10,6 +10,42 @@ production release.
 
 ## [Unreleased]
 
+### Added - WooCommerce orders arrive without "Import recent orders"
+
+- **Symptom (production):** WooCommerce orders appeared only when someone
+  pressed "Import recent orders". Webhooks are registered on connect only
+  when `WOOCOMMERCE_WEBHOOK_CALLBACK_BASE` is https; production did not set
+  it, so the three connected stores have none, and nothing else imported.
+- **Webhooks for stores already connected:**
+  `WooCommerceConnectionService.ensure_webhooks` reads the store's webhook
+  list and changes only what is wrong. It creates what is missing, switches
+  one of ours back on, deletes a duplicate, and replaces one left at an old
+  address. Run again, it writes nothing. A webhook is ours when its delivery
+  URL ends in `/<tenant id>/<store id>`, so webhooks the store accepted but
+  this side never recorded are adopted, not doubled. No reconnect is needed.
+- **Hourly import:** `woocommerce.import_orders_all` runs at 17 minutes past
+  each hour and queues `woocommerce.import_orders_one` per workspace. That
+  task checks the webhooks of each connected WooCommerce store, then imports
+  its orders of the last two days. It is the same upsert as the webhook, so
+  an order is never added twice.
+- **Honoured:** a store with order sync switched off is skipped. A store
+  that is unreachable is logged and left for the next hour without stopping
+  the workspace's other stores.
+- **Tenant safety:** no unscoped repository was added. Workspaces come from
+  the `tenants` table (`TenantRepository.active_ids`, ids only); stores are
+  read through the scoped `StoreRepository` inside each workspace's context.
+  Trade-off: one small task per workspace per hour, also for workspaces with
+  no WooCommerce store.
+- **No schema change.**
+- **Deploy:** set `WOOCOMMERCE_WEBHOOK_CALLBACK_BASE` on the server and
+  restart the API, worker and beat; see
+  `docs/track-e/E7_W4B_WOOCOMMERCE_WEBHOOKS.md`. Without the setting the
+  hourly import still runs and webhooks stay unregistered.
+- **Not verified:** tested against a faked WooCommerce and real Postgres
+  only. Not run against a real store, a broker or beat, and not deployed.
+  The webhook receiver still ignores the order sync switch (listed in the
+  same document).
+
 ### Changed - imported products are no longer resynced from AliExpress on a schedule (owner decision 2026-12-22)
 
 - **Why:** "once imported, done; only check when the user asks." The
