@@ -96,6 +96,10 @@ test.describe("AuthProvider still mounts where a session is needed", () => {
 
 test.describe("Protected routes are still enforced", () => {
   test("an unauthenticated visitor is sent to sign in", async ({ page }) => {
+    // The server's refusal, stated: an unreachable API is not "signed out".
+    await page.route(`**${REFRESH}`, (route) =>
+      route.fulfill({ status: 401, contentType: "application/json", body: "{}" }),
+    );
     await page.goto("/dashboard");
     await expect(page).toHaveURL(/\/login/);
   });

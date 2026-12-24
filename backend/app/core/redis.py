@@ -108,12 +108,20 @@ def get_redis(purpose: RedisPurpose = RedisPurpose.CACHE) -> Redis[str]:
 
 
 async def close_redis_clients() -> None:
-    """Close every client. Called on application shutdown."""
-    for purpose, (_, client) in list(_clients.items()):
+    """Close every client. Called on application shutdown.
+
+    A client bound to another loop is dropped, not closed, for the reason
+    given in :func:`get_redis`: its connections cannot be closed from here, and
+    trying raises "Event loop is closed" and leaves the remaining clients open.
+    """
+    loop = _running_loop()
+    for purpose, (bound, client) in list(_clients.items()):
+        _clients.pop(purpose, None)
+        if bound is not None and bound is not loop:
+            continue
         # `aclose` is the correct API in redis-py 5+ (`close` is deprecated).
         # It exists at runtime but is missing from the shipped type stubs.
         await client.aclose()  # type: ignore[attr-defined]
-        _clients.pop(purpose, None)
     logger.info("redis_clients_closed")
 
 
