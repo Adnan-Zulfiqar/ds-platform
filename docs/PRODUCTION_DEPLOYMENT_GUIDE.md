@@ -163,6 +163,16 @@ the frontend. In production it also needs:
 - `proxy_set_header X-Forwarded-Proto https`, so the application knows the
   original scheme
 
+Upstream names are re-resolved through Docker's DNS every 10 seconds
+(`resolver` plus `server ... resolve` in `nginx/nginx.conf`), so re-creating the
+backend or frontend container does not need an nginx restart. Expect failed
+requests for up to about 10 seconds while the old address is still cached. This
+needs nginx 1.27.3 or newer.
+
+Behind a Cloudflare Tunnel, set `NGINX_TUNNEL_SOURCE` so nginx's rate limits
+count visitors rather than the tunnel; see `docs/PRODUCTION_SECURITY.md`
+section 7.
+
 `SECURITY_COOKIE_SECURE=true` assumes TLS terminates in front. Without it the
 browser will not send the refresh cookie and every session silently ends at the
 first refresh.

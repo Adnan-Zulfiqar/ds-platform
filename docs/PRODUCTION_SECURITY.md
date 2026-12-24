@@ -265,6 +265,22 @@ ignored and per-IP limits become per-deployment limits — visibly wrong rather
 than silently forgeable. No private deployment address is committed anywhere in
 this repository.
 
+**When nginx is the entry point** (the tunnel points at nginx, not at uvicorn)
+there are two hops and each needs its own answer:
+
+| Hop | Setting | Value |
+|---|---|---|
+| tunnel -> nginx | `NGINX_TUNNEL_SOURCE` (Compose, for the nginx container) | the address the connector arrives from: the Compose network's gateway when it runs on the Docker host |
+| nginx -> API | `SECURITY_TRUSTED_PROXIES` | the Compose network's CIDR |
+
+nginx believes `CF-Connecting-IP` only from `NGINX_TUNNEL_SOURCE`, keys its own
+`limit_req` / `limit_conn` on the result, and **overwrites** the header it
+passes to the API with that result. The API therefore never sees a caller's own
+copy of `CF-Connecting-IP`. Unset, `NGINX_TUNNEL_SOURCE` is the nginx
+container's loopback: nothing is trusted, and nginx's limits count the socket
+peer, which behind a tunnel is one bucket for every visitor - the same visible,
+unforgeable failure as a blank `SECURITY_TRUSTED_PROXIES`.
+
 With the contract in place: uvicorn hands over the true peer (`127.0.0.1`), the
 application sees that it is a configured trusted proxy, and only then does it
 read `CF-Connecting-IP` / `X-Forwarded-For`. The chain is walked right-to-left,
@@ -355,6 +371,11 @@ Stated plainly rather than omitted.
   contract requires. That is inherent to trusting loopback rather than a defect
   in the resolver: anything already running on that host is inside the trust
   boundary.
+- **`NGINX_TUNNEL_SOURCE` is a manual deployment step too**, with the same
+  symptom when it is missing. It also trusts every process on the Docker host
+  that connects to nginx's published port, because such a connection arrives
+  from the same gateway address as the tunnel. Do not expose that port beyond
+  the host.
 - **Nginx's `X-Forwarded-For` comment is inaccurate.** It says the header is
   overwritten; `$proxy_add_x_forwarded_for` appends. The behaviour is safe
   because the resolver walks right-to-left, but the comment misleads. Left

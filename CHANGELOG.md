@@ -10,6 +10,50 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - nginx kept sending requests to an address the backend no longer had
+
+- **Symptom (production, 2026-12-22):** the backend container was re-created,
+  came back on a new address, and nginx answered 502 for about 12 hours, until
+  it was restarted.
+- **Cause:** `server backend:8000;` and `server frontend:3000;` in
+  `nginx/nginx.conf` are resolved once, when nginx starts.
+- **Fix:** both upstreams use Docker's DNS (`resolver 127.0.0.11 valid=10s`)
+  with a shared `zone` and `server ... resolve`, which open-source nginx
+  supports from 1.27.3. `keepalive 32` is kept.
+- **Limits:** requests can still fail for up to about 10 seconds after a
+  container is re-created, until the cached answer expires. nginx now also
+  starts when a name does not resolve yet (it answers 502 until it does),
+  where it used to refuse to start.
+
+### Fixed - nginx rate-limited every visitor as one address
+
+- **Cause:** all traffic arrives through the Cloudflare Tunnel, so nginx saw
+  every visitor as the Docker gateway, and `limit_req` (30 r/s) and
+  `limit_conn` (20) were shared by everybody.
+- **Fix:** nginx reads the visitor from `CF-Connecting-IP`, but only when the
+  socket peer is the address in the new Compose setting `NGINX_TUNNEL_SOURCE`.
+  From any other peer the header is ignored. nginx also overwrites the
+  `CF-Connecting-IP` it passes to the API with the address it resolved, so the
+  API no longer receives a caller's own copy of that header.
+  `app/core/client_ip.py` is unchanged and resolves the same visitor as before.
+- **Needs a deployment step:** set `NGINX_TUNNEL_SOURCE` to the Compose
+  network's gateway on the production host and re-create the nginx container.
+  Unset, nothing is trusted and the limits stay shared, as they were. No
+  address is committed: it is a fact about one deployment, like
+  `SECURITY_TRUSTED_PROXIES` (`docs/PRODUCTION_SECURITY.md` section 7).
+- **Trade-offs:** another process on the Docker host that connects to nginx's
+  published port arrives from the same gateway and is trusted like the tunnel.
+  nginx's access log now records the visitor's address instead of the
+  gateway's.
+- **Verified:** against nginx 1.27.5 in throwaway containers: `nginx -t`
+  passes; a stub backend re-created on a new address was served again within
+  10 seconds with no reload, where the old configuration answered 502 until the
+  test ended; a second visitor got 12 of 12 requests through during a flood
+  from the first, where the old configuration refused 12 of 12; a caller that
+  was not the gateway could not set its address with a forged header. **Not
+  verified:** the production host, a real Cloudflare Tunnel, or the full
+  Compose stack.
+
 ### Changed - Drafts and Products lists no longer load every variant and image
 
 - **Measured first (production data, read-only, 2026-12-22).** A page of the
