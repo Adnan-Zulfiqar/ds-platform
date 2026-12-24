@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { Loader2 } from "lucide-react";
@@ -27,10 +28,7 @@ import {
 import { PublishChecklist } from "@/components/drafts/editor-header/publish-checklist";
 import { formatSupplierSyncedAt, readinessFor } from "@/components/drafts/editor-header/readiness";
 import { deriveEditorLifecycle } from "@/lib/editor-lifecycle";
-import {
-  DESCRIPTION_MAX_LENGTH,
-  RichTextDescriptionEditor,
-} from "@/components/drafts/rich-text-description-editor";
+import { DESCRIPTION_MAX_LENGTH } from "@/components/drafts/description-limits";
 import type { SaveState } from "@/components/drafts/editor-header/save-state-indicator";
 import { ProductVersionHistorySheet } from "@/components/products/product-version-history-sheet";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -73,6 +71,36 @@ import type {
   ProductUpdatePayload,
   ShopifyPublishResult,
 } from "@/types/api";
+
+const loadDescriptionEditor = () =>
+  import("@/components/drafts/rich-text-description-editor");
+
+/**
+ * The rich-text editor, loaded apart from the page.
+ *
+ * TipTap and ProseMirror are the largest thing this page uses (572 kB, 170 kB
+ * gzipped, of the route's 971 kB in the 2026-12-22 build) and only the
+ * Description tab shows them; the page opens on Overview. `ssr: false`
+ * changes nothing visible: the editor already rendered this same placeholder
+ * until it had mounted in the browser.
+ */
+const RichTextDescriptionEditor = dynamic(
+  () => loadDescriptionEditor().then((module) => module.RichTextDescriptionEditor),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        className="min-h-64 animate-pulse rounded-md border bg-muted/30"
+        data-testid="draft-description-editor-loading"
+        aria-busy="true"
+        aria-label="Loading description editor"
+      />
+    ),
+  },
+);
+
+/** How long after the page appears the editor's code is fetched anyway. */
+const DESCRIPTION_EDITOR_PRELOAD_MS = 2000;
 
 interface DraftProductEditorProps {
   productId: string;
@@ -144,6 +172,16 @@ export function DraftProductEditor({ productId }: DraftProductEditorProps) {
   const [tab, setTab] = useState<EditorTab>(
     isEditorTab(tabParam) ? tabParam : "overview",
   );
+
+  // Fetch the description editor's code shortly after the page is up, so the
+  // Description tab opens without a wait. After, not with, the first load:
+  // that is the whole saving. A failed fetch is retried when the tab opens.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      loadDescriptionEditor().catch(() => undefined);
+    }, DESCRIPTION_EDITOR_PRELOAD_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const { data, isPending, isError, error, refetch } = useDraft(productId);
   const listingsQuery = useDraftListings(productId);
