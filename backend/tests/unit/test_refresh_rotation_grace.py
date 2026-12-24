@@ -205,6 +205,31 @@ class TestReuseIsStillTheft:
         await self.assert_theft(browser, token_a)
         assert not browser.row(other_device).is_usable()
 
+    async def test_the_revocation_is_committed_before_the_request_fails(
+        self, browser: _Session
+    ) -> None:
+        """The request transaction rolls back when the service raises.
+
+        Without its own commit the mass revocation is undone with it, which is
+        what production did: the reuse was logged and no session ended.
+        """
+        token_a = await browser.sign_in()
+        await browser.service.refresh(token_a)
+        browser.age_rotation(token_a, seconds=11)
+        assert browser.db.commits == 0
+
+        await self.assert_theft(browser, token_a)
+
+        assert browser.db.commits == 1
+
+    async def test_a_tolerated_second_tab_commits_nothing_itself(self, browser: _Session) -> None:
+        token_a = await browser.sign_in()
+        await browser.service.refresh(token_a)
+
+        await browser.service.refresh(token_a)
+
+        assert browser.db.commits == 0
+
     async def test_reuse_just_inside_the_window_is_still_tolerated(self, browser: _Session) -> None:
         """The boundary, so the window cannot quietly grow or vanish."""
         token_a = await browser.sign_in()

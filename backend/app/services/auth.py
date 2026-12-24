@@ -523,6 +523,14 @@ class AuthService(BaseService):
             successor = await self._successor_within_grace(record)
             if successor is None:
                 revoked_count = await self.refresh_tokens.revoke_all_for_user(record.user_id)
+                # Committed here, which no other path in this service does,
+                # because this request is about to fail: the request-scoped
+                # transaction rolls back on any raised error, and until
+                # 2026-12-24 that silently undid the revocation. The log line
+                # said the sessions were terminated and every one of them was
+                # still live. Nothing else has been written in this
+                # transaction, so there is nothing to commit by accident.
+                await self.session.commit()
                 self.logger.error(
                     "refresh_token_reuse_detected",
                     user_id=str(record.user_id),

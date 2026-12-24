@@ -119,6 +119,14 @@ attacker with a live session. Covered by
 `tests/integration/test_auth_flows.py::TestTokenRotation` and
 `tests/unit/test_refresh_rotation_grace.py`.
 
+**The revocation is committed before the request fails.** The request's
+transaction rolls back whenever a handler raises, and the reuse path raises.
+Until 2026-12-24 that rollback undid the revocation: the reuse was logged with
+a count of sessions terminated and all of them stayed live. What the user saw
+as "signed out everywhere" was the browser discarding its access token on the
+401. `AuthService.refresh` now commits the revocation itself, the one place in
+that service that does.
+
 ### Rotation grace
 
 Two browser tabs share one refresh cookie. When both renew at the same moment,

@@ -32,6 +32,11 @@ production release.
   (15 minutes, not renewable) and no session. Reuse outside the window, of a
   signed-out token, or after the replacement was revoked, still ends every
   session. Detail: `docs/Authentication.md`, "Rotation grace".
+- **Also fixed, found while testing this:** the mass revocation on detected
+  reuse was rolled back with the failing request, so it logged the sessions as
+  terminated and left all of them live. It is now committed. **This makes
+  reuse detection end sessions for real for the first time**, including for a
+  browser that lost a refresh response in transit.
 - **No schema change.** The rotation record is a Redis key with a 10-second
   expiry. If Redis is unavailable the grace does not apply and reuse is
   handled as before.
