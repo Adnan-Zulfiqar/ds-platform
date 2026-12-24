@@ -343,6 +343,49 @@ def by_id(batch: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {item["externalId"]: item for item in batch["items"]}
 
 
+async def quiet_for(
+    db_session: AsyncSession, batch_id: str, *, minutes: int, created_hours_ago: int = 0
+) -> None:
+    """Make a batch look as if nothing has touched it for ``minutes``. The
+    database writes ``updated_at`` itself, so a test cannot wait for it."""
+    await db_session.execute(
+        sa.update(CategoryImportItem)
+        .where(CategoryImportItem.batch_id == uuid.UUID(batch_id))
+        .values(
+            updated_at=sa.func.now() - sa.func.make_interval(0, 0, 0, 0, 0, minutes),
+            created_at=sa.func.now() - sa.func.make_interval(0, 0, 0, 0, created_hours_ago),
+        )
+    )
+    await db_session.flush()
+
+
+async def forget_the_first_queueing(
+    db_session: AsyncSession, queued: list[tuple[str, str]]
+) -> None:
+    """Starting a batch queues its task when the request commits. Here
+    nothing commits until a task's first savepoint is released, so that
+    first queueing would show up in the middle of whatever runs next. Let it
+    happen now, then drop it: these tests are about what is queued *again*."""
+    async with db_session.begin_nested():
+        pass
+    queued.clear()
+
+
+async def sweep(owner: dict[str, Any]) -> dict[str, int]:
+    result = await tasks._sweep_tenant(tenant_of(owner))
+    set_tenant_id(tenant_of(owner))
+    return result
+
+
+async def set_rows(db_session: AsyncSession, external_id: str, **values: Any) -> None:
+    await db_session.execute(
+        sa.update(CategoryImportItem)
+        .where(CategoryImportItem.external_id == external_id)
+        .values(**values)
+    )
+    await db_session.flush()
+
+
 # -- Browsing ---------------------------------------------------------------
 
 
@@ -787,7 +830,7 @@ async def test_running_the_task_twice_creates_nothing_twice(
     assert await progress(client, headers, batch["batchId"]) == before
 
 
-async def test_a_product_left_mid_way_by_a_dead_worker_is_finished_without_a_duplicate(
+async def test_a_product_left_mid_way_by_a_dead_worker_is_never_sent_a_second_time_unasked(
     client: AsyncClient,
     db_session: AsyncSession,
     supplier: Supplier,
@@ -797,28 +840,56 @@ async def test_a_product_left_mid_way_by_a_dead_worker_is_finished_without_a_dup
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The first delivery created the WooCommerce product and died before
-    recording it. The redelivered task must adopt that product."""
+    recording it. Nothing here knows whether the store has the product, so
+    neither the redelivered task nor the sweep sends it again. The merchant
+    is told, and sending the draft by hand adopts the store's product."""
     priced(monkeypatch)
     owner, headers, store_id = await workspace(client)
     batch = await start(client, headers, store_id, ONE_VARIANT)
     await run(owner, batch["batchId"])
     assert len(shop.products) == 1
 
-    # Put the row back to where a worker that died mid-product leaves it.
+    # Put the row back to where a worker that died mid-upload leaves it.
     await db_session.execute(
         sa.update(CategoryImportItem).values(
             state="processing", store_product_id=None, admin_url=None, finished_at=None
         )
     )
     await db_session.flush()
+    shop.calls.clear()
+    queued.clear()
 
-    await run(owner, batch["batchId"])
+    # The redelivered task leaves it alone.
+    again = await run(owner, batch["batchId"])
+    assert again["processed"] == 0 and shop.calls == []
 
-    after = await progress(client, headers, batch["batchId"])
-    assert after["items"][0]["state"] == "uploaded"
+    # So does the sweep while the batch could still have a task alive.
+    await quiet_for(db_session, batch["batchId"], minutes=29)
+    assert (await sweep(owner))["needs_attention"] == 0
+    assert (await progress(client, headers, batch["batchId"]))["items"][0]["state"] == "processing"
+
+    await quiet_for(db_session, batch["batchId"], minutes=31)
+    assert await sweep(owner) == {"requeued": 0, "resumed": 0, "needs_attention": 1, "failed": 0}
+
+    item = (await progress(client, headers, batch["batchId"]))["items"][0]
+    assert item["state"] == "needs_attention"
+    assert item["errorCode"] == "upload_interrupted"
+    assert "may or may not have this product" in item["errorMessage"]
+    assert item["productId"] is not None
+    assert queued == [] and shop.calls == []
     assert len(shop.products) == 1
-    assert after["items"][0]["storeProductId"] == str(next(iter(shop.products)))
-    assert (await db_session.scalar(sa.select(sa.func.count(Product.id)))) == 1
+
+    # Sent again by hand, the draft finds the store's product by its SKU.
+    from app.integrations.woocommerce.publish import WooCommercePublishService
+
+    set_tenant_id(tenant_of(owner))
+    result = await WooCommercePublishService(db_session).publish(
+        product_id=uuid.UUID(item["productId"]),
+        store_id=uuid.UUID(store_id),
+        expected_updated_at=None,
+        as_draft=True,
+    )
+    assert len(shop.products) == 1 and result.external_id == str(next(iter(shop.products)))
 
 
 async def test_a_store_that_refuses_the_product_leaves_a_draft_and_the_reason(
@@ -918,3 +989,221 @@ class TestWithoutAFreightQuote:
         assert variant.sell_price_currency == "USD"
         [listed] = shop.products.values()
         assert listed["regular_price"] == f"{variant.sell_price:.2f}"
+
+
+# -- Batches a task left unfinished ---------------------------------------------
+
+
+async def test_a_batch_that_was_never_picked_up_is_sent_to_the_queue_again(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker was down when the batch was started, or the task was
+    killed before its first product."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+    await forget_the_first_queueing(db_session, queued)
+    await quiet_for(db_session, batch["batchId"], minutes=31)
+
+    assert await sweep(owner) == {"requeued": 1, "resumed": 0, "needs_attention": 0, "failed": 0}
+    assert queued == [(str(tenant_of(owner)), batch["batchId"])]
+
+    # Sent once per quiet period, not on every run while the message waits.
+    assert (await sweep(owner))["requeued"] == 0
+    assert len(queued) == 1
+
+    await run(owner, batch["batchId"])
+    after = await progress(client, headers, batch["batchId"])
+    assert after["finished"] is True
+    assert {item["state"] for item in after["items"]} == {"uploaded"}
+    assert len(shop.products) == 2
+
+
+async def test_a_product_interrupted_before_its_draft_was_saved_is_done_again(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No draft on the row means the import never committed, and the store
+    is only contacted after it does. Doing the product again is safe."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT)
+    await set_rows(db_session, ONE_VARIANT, state="processing")
+    await forget_the_first_queueing(db_session, queued)
+    await quiet_for(db_session, batch["batchId"], minutes=31)
+
+    assert await sweep(owner) == {"requeued": 1, "resumed": 1, "needs_attention": 0, "failed": 0}
+
+    await run(owner, batch["batchId"])
+    item = (await progress(client, headers, batch["batchId"]))["items"][0]
+    assert item["state"] == "uploaded" and len(shop.products) == 1
+
+
+async def test_rows_stuck_for_days_are_closed_with_the_reason_not_resumed(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shape found in production: one row ``processing``, the rest
+    ``queued``, for days."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS, GONE)
+    await run(owner, batch["batchId"])
+    drafted = by_id(await progress(client, headers, batch["batchId"]))[ONE_VARIANT]["productId"]
+    await set_rows(db_session, ONE_VARIANT, state="processing", finished_at=None)
+    await set_rows(db_session, MANY_VARIANTS, state="processing", product_id=None, finished_at=None)
+    await set_rows(
+        db_session, GONE, state="queued", error_code=None, error_message=None, finished_at=None
+    )
+    products_in_store = len(shop.products)
+    shop.calls.clear()
+    supplier.calls.clear()
+    queued.clear()
+    await quiet_for(db_session, batch["batchId"], minutes=60 * 24 * 3, created_hours_ago=72)
+
+    assert await sweep(owner) == {"requeued": 0, "resumed": 0, "needs_attention": 1, "failed": 2}
+
+    after = await progress(client, headers, batch["batchId"])
+    assert after["finished"] is True
+    items = by_id(after)
+    assert items[ONE_VARIANT]["state"] == "needs_attention"
+    assert items[ONE_VARIANT]["errorCode"] == "upload_interrupted"
+    assert items[ONE_VARIANT]["productId"] == drafted
+    for external_id in (MANY_VARIANTS, GONE):
+        assert items[external_id]["state"] == "failed"
+        assert items[external_id]["errorCode"] == "import_interrupted"
+        assert "Start the import again" in items[external_id]["errorMessage"]
+    # Nothing was sent anywhere, and nothing was queued.
+    assert queued == [] and shop.calls == [] and supplier.calls == []
+    assert len(shop.products) == products_in_store
+
+    # A second run finds nothing left to do.
+    assert await sweep(owner) == {"requeued": 0, "resumed": 0, "needs_attention": 0, "failed": 0}
+
+
+async def test_a_batch_a_task_is_still_working_on_is_left_alone(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One row touched a minute ago is a task alive, however old the others."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+    await quiet_for(db_session, batch["batchId"], minutes=120)
+    await set_rows(
+        db_session,
+        ONE_VARIANT,
+        state="processing",
+        updated_at=sa.func.now() - sa.func.make_interval(0, 0, 0, 0, 0, 1),
+    )
+    await forget_the_first_queueing(db_session, queued)
+
+    assert await sweep(owner) == {"requeued": 0, "resumed": 0, "needs_attention": 0, "failed": 0}
+    states = by_id(await progress(client, headers, batch["batchId"]))
+    assert states[ONE_VARIANT]["state"] == "processing"
+    assert states[MANY_VARIANTS]["state"] == "queued" and queued == []
+
+
+async def test_the_sweep_of_one_workspace_does_not_touch_anothers_batch(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+) -> None:
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT)
+    await quiet_for(db_session, batch["batchId"], minutes=600, created_hours_ago=72)
+    stranger = await register(client)
+    await forget_the_first_queueing(db_session, queued)
+
+    totals = await tasks._sweep_tenant(tenant_of(stranger))
+    set_tenant_id(tenant_of(owner))
+
+    assert totals == {"requeued": 0, "resumed": 0, "needs_attention": 0, "failed": 0}
+    assert (await progress(client, headers, batch["batchId"]))["items"][0]["state"] == "queued"
+    assert queued == []
+
+
+async def test_two_deliveries_of_one_batch_cannot_both_take_a_product(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+) -> None:
+    from app.services.category_import import CategoryImportService
+
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT)
+    set_tenant_id(tenant_of(owner))
+    service = CategoryImportService(db_session)
+    (item_id,) = await service.queued_item_ids(uuid.UUID(batch["batchId"]))
+
+    assert await service.begin_item(item_id) is not None
+    assert await service.begin_item(item_id) is None
+    assert await tasks._process_item(item_id) == "not_claimed"
+    assert shop.products == {} and "aliexpress.ds.product.get" not in supplier.methods()
+
+
+async def test_at_the_time_limit_the_product_in_hand_is_closed_and_the_rest_stay_queued(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS, GONE)
+    await run(owner, batch["batchId"])
+    # ONE_VARIANT was mid-upload (its draft exists), MANY_VARIANTS mid-import.
+    await set_rows(db_session, ONE_VARIANT, state="processing", finished_at=None)
+    await set_rows(db_session, MANY_VARIANTS, state="processing", product_id=None, finished_at=None)
+    await set_rows(
+        db_session, GONE, state="queued", error_code=None, error_message=None, finished_at=None
+    )
+    ids = {
+        row.external_id: row.id
+        for row in (await db_session.scalars(sa.select(CategoryImportItem))).all()
+    }
+    tenant, batch_id = tenant_of(owner), uuid.UUID(batch["batchId"])
+
+    first = await tasks._stop_at_time_limit(tenant, batch_id, ids[ONE_VARIANT])
+    second = await tasks._stop_at_time_limit(tenant, batch_id, ids[MANY_VARIANTS])
+    # A product that was finished after all is not reopened.
+    third = await tasks._stop_at_time_limit(tenant, batch_id, ids[MANY_VARIANTS])
+    set_tenant_id(tenant)
+
+    assert (first["interrupted"], first["remaining"]) == ("needs_attention", 1)
+    assert (second["interrupted"], second["remaining"]) == ("failed", 1)
+    assert third["interrupted"] is None
+    items = by_id(await progress(client, headers, batch["batchId"]))
+    assert items[ONE_VARIANT]["errorCode"] == "upload_interrupted"
+    assert items[MANY_VARIANTS]["errorCode"] == "import_timed_out"
+    assert items[GONE]["state"] == "queued"

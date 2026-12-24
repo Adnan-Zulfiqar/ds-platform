@@ -45,6 +45,44 @@ production release.
   whether products are fetched from the supplier, and the owner's rule is for
   every workspace.
 
+### Fixed - category import batches left unfinished for days
+
+- **Symptom (production, 2026-12-24):** 24 category import rows stuck, 1
+  `processing` and 23 `queued`, for days. Nothing cleaned them up.
+- **Cause 1, the time limit.** The task ran under the worker's 300 s soft
+  and 360 s hard limits; a batch of 25 takes a median 266 s. A task killed
+  at the hard limit is not delivered again. The soft limit was also caught
+  by the `except Exception` that records a product's failure, so it was
+  written to the product in hand and the task carried on.
+- **Cause 2, no sweep.** A batch whose task died, or whose task was never
+  queued because the broker was down, stayed as it was.
+- **Fix, limits:** `category_import.run` has its own limits, 20 minutes soft
+  and 22 hard. At the soft limit the product in hand is closed with a
+  reason and the rest of the batch is queued as a new task.
+- **Fix, sweep:** `category_import.sweep` runs every ten minutes and settles
+  batches nothing has touched for 30 minutes. A product nothing was sent to
+  the store for is queued again. A product whose upload may have reached
+  the store becomes `needs_attention` (`upload_interrupted`) and is never
+  sent again unasked. Rows older than 6 hours are failed with the reason
+  (`import_interrupted`) instead of resumed.
+- **Changed behaviour:** the task starts `queued` rows only, each taken with
+  one conditional UPDATE. It no longer redoes a `processing` row on
+  redelivery. That immediate retry was the one way to a duplicate
+  WooCommerce product, while the first delivery's write was still running
+  in the store.
+- **Tenant safety:** no unscoped repository was added. Workspaces come from
+  the `tenants` table (`TenantRepository.active_ids`, ids only); rows are
+  read and changed through the tenant-scoped repository.
+- **No schema change.**
+- **On deploy** the first sweep closes the 24 stuck rows by itself: the 23
+  `queued` ones as `failed` with `import_interrupted`, and the `processing`
+  one as `needs_attention` if its draft was saved, `failed` if not.
+- **Not verified:** real Postgres and a faked store only. Not run under a
+  broker, and the soft time limit was raised in a test, not reached by a
+  worker. That the hard limit caused the 24 rows is inferred from the limits
+  and the shape of the rows, not read from worker logs. See
+  `docs/CATEGORY_BATCH_IMPORT.md`.
+
 ### Fixed - a task refused by the AliExpress quota failed permanently within seconds
 
 - **Symptom (production worker logs, 48 hours to 2026-12-21):** 287
