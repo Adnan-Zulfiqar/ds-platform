@@ -200,14 +200,14 @@ celery_app.conf.update(
             "task": "orders.cleanup",
             "schedule": 60 * 60 * 24,
         },
-        "products-sweep-stale": {
-            "task": "products.sweep_stale",
-            "schedule": 60 * 60 * 12,  # matches the 12h staleness threshold
-        },
-        "inventory-sync": {
-            "task": "inventory.sync",
-            "schedule": 60 * 60 * 6,
-        },
+        # No scheduled resync of imported products from AliExpress (owner
+        # decision 2026-12-22): a product is imported once and refreshed only
+        # when the merchant asks. ``products.sweep_stale`` (every 12h) and
+        # ``inventory.sync`` (every 6h) were scheduled here; each spent one
+        # supplier call per product per run, and together they exhausted the
+        # workspace quota that the order sync below also needs. Both tasks stay
+        # registered, so a message already queued is still consumed and either
+        # can be sent by hand. ``test_scheduled_product_resync.py`` holds this.
         "pricing-recalculate": {
             "task": "pricing.recalculate",
             "schedule": 60 * 60 * 12,

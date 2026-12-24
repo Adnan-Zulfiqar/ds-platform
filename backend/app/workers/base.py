@@ -7,11 +7,13 @@ Two problems every background job in this platform shares, solved once here:
   :func:`enqueue` attaches a serialised context that the worker rebinds.
 * **Transient failure.** Marketplace APIs rate-limit and time out constantly.
   :class:`BaseTask` retries with exponential backoff and jitter by default, so
-  individual tasks do not each reimplement it.
+  individual tasks do not each reimplement it. A failure that names its own
+  wait (an exhausted supplier quota) is rescheduled after that wait instead.
 """
 
 from __future__ import annotations
 
+import random
 from typing import Any
 
 from celery import Task
@@ -22,6 +24,36 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 CONTEXT_KWARG = "_context"
+
+#: Retries allowed when the failure is a quota that reopens at a known time.
+#:
+#: Far above ``BaseTask.max_retries`` on purpose. Waiting for a quota window is
+#: not a fault: three attempts a few seconds apart all land in the same
+#: 60-second window, which is how 355 scheduled sync tasks were lost in production
+#: (worker logs, 2026-12-21). Bounded all the same, so a quota that never reopens (or a
+#: limiter that stays closed because Redis is down) still ends in
+#: ``task_failed_permanently`` rather than a task that circulates for ever.
+QUOTA_WAIT_MAX_RETRIES = 12
+
+#: Spread added on top of the stated wait. Small: the quota is counted per
+#: window, so arriving later in the window gains nothing, and a task that waits
+#: longer only loses its place to whatever else is calling the supplier. It
+#: exists so several hundred deferred tasks do not hit the broker and the
+#: database in the same second.
+QUOTA_WAIT_JITTER_SECONDS = 5.0
+
+
+def quota_wait_seconds(exc: BaseException | None) -> float | None:
+    """The wait a failure asks for, or ``None`` when it names none.
+
+    Read by attribute rather than by type: this module sits below the
+    integrations and must not import them, and every rate-limit error in the
+    codebase already carries ``retry_after_seconds``.
+    """
+    wait = getattr(exc, "retry_after_seconds", None)
+    if isinstance(wait, bool) or not isinstance(wait, int | float) or wait <= 0:
+        return None
+    return float(wait)
 
 
 class BaseTask(Task):
@@ -43,6 +75,59 @@ class BaseTask(Task):
     retry_backoff = True
     retry_backoff_max = 600
     retry_jitter = True
+
+    def retry(
+        self,
+        args: Any = None,
+        kwargs: Any = None,
+        exc: Exception | None = None,
+        throw: bool = True,
+        eta: Any = None,
+        countdown: float | None = None,
+        max_retries: int | None = None,
+        **options: Any,
+    ) -> Any:
+        """Reschedule after the wait the failure itself names, when it names one.
+
+        The automatic retry passes an exponential backoff measured in seconds.
+        For an exhausted quota that is the wrong clock: the limiter says when
+        the window reopens, and any earlier attempt is refused again and spends
+        a retry for nothing.
+
+        Trade-off: Celery keeps one retry counter per task, so quota waits and
+        ordinary failures share it. A task that has waited for the quota more
+        than ``max_retries`` times and then fails for another reason is not
+        retried again. Keeping two counters would mean carrying state in the
+        message, which is not worth it for a case this narrow.
+        """
+        wait = quota_wait_seconds(exc)
+        if wait is None or eta is not None:
+            return super().retry(
+                args=args,
+                kwargs=kwargs,
+                exc=exc,
+                throw=throw,
+                eta=eta,
+                countdown=countdown,
+                max_retries=max_retries,
+                **options,
+            )
+        try:
+            return super().retry(
+                args=args,
+                kwargs=kwargs,
+                exc=exc,
+                throw=throw,
+                countdown=wait + random.uniform(0, QUOTA_WAIT_JITTER_SECONDS),  # noqa: S311 — scheduling spread, not a security decision
+                max_retries=max(QUOTA_WAIT_MAX_RETRIES, max_retries or 0),
+                **options,
+            )
+        finally:
+            # Celery records a passed ``max_retries`` on the task instance and
+            # its automatic retry then reuses it for every later failure in
+            # this process. Left in place, one quota wait would quietly give
+            # all failures of this task the larger budget.
+            self.__dict__.pop("override_max_retries", None)
 
     def on_failure(
         self,
@@ -97,4 +182,11 @@ def enqueue(task: Task, *args: Any, **kwargs: Any) -> Any:
     return task.apply_async(args=args, kwargs=kwargs)
 
 
-__all__ = ["CONTEXT_KWARG", "BaseTask", "enqueue"]
+__all__ = [
+    "CONTEXT_KWARG",
+    "QUOTA_WAIT_JITTER_SECONDS",
+    "QUOTA_WAIT_MAX_RETRIES",
+    "BaseTask",
+    "enqueue",
+    "quota_wait_seconds",
+]
