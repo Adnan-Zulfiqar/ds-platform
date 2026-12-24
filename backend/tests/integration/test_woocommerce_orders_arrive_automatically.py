@@ -84,11 +84,31 @@ async def connected_without_webhooks(
     return tenant_id, store_id
 
 
-async def order_count(db_session: AsyncSession) -> int:
+async def order_count(db_session: AsyncSession, store_id: str) -> int:
+    """This store's orders. Never "every order in the database": other test
+    files commit rows of their own, and CI runs them in the same database."""
     count = await db_session.scalar(
-        sa.select(sa.func.count()).select_from(Order).where(Order.source == OrderSource.WOOCOMMERCE)
+        sa.select(sa.func.count())
+        .select_from(Order)
+        .where(Order.source == OrderSource.WOOCOMMERCE, Order.store_id == uuid.UUID(store_id))
     )
     return int(count or 0)
+
+
+async def orders_of(db_session: AsyncSession, tenant_id: str) -> list[str]:
+    """External ids of every order one workspace has, from any channel."""
+    rows = await db_session.scalars(
+        sa.select(Order.external_id)
+        .where(Order.tenant_id == uuid.UUID(tenant_id))
+        .order_by(Order.external_id)
+    )
+    return list(rows.all())
+
+
+async def orders_anywhere(db_session: AsyncSession) -> int:
+    """Every order row there is, in every workspace. Only ever compared with
+    itself before and after a run, so rows other tests left do not matter."""
+    return int(await db_session.scalar(sa.select(sa.func.count()).select_from(Order)) or 0)
 
 
 # --- registering webhooks on a store that is already connected ---------------
@@ -126,7 +146,7 @@ async def test_an_already_connected_store_gets_its_webhooks_without_reconnecting
         hook_url(tenant_id, store_id), content=body, headers=signed(secret, body)
     )
     assert response.status_code == 200, response.text
-    assert await order_count(db_session) == 1
+    assert await order_count(db_session, store_id) == 1
 
 
 async def test_registering_again_changes_nothing_on_the_store(
@@ -270,7 +290,7 @@ async def test_the_hourly_run_imports_orders_and_registers_missing_webhooks(
 
     assert totals == {"stores": 1, "failed": 0, "fetched": 2, "created": 2, "webhooks": 1}
     assert len(shop.webhooks) == 2
-    assert await order_count(db_session) == 2
+    assert await order_count(db_session, store_id) == 2
     assert await db_session.scalar(sa.select(Order).where(Order.external_id == f"{store_id}:1"))
 
 
@@ -291,7 +311,7 @@ async def test_an_order_that_also_arrived_by_webhook_is_not_duplicated(
         hook_url(tenant_id, store_id), content=body, headers=signed(secret, body)
     )
     assert delivered.status_code == 200, delivered.text
-    assert await order_count(db_session) == 1
+    assert await order_count(db_session, store_id) == 1
 
     set_tenant_id(uuid.UUID(tenant_id))  # the receiver cleared it
     first = await woo_tasks._import_for_tenant()
@@ -299,7 +319,7 @@ async def test_an_order_that_also_arrived_by_webhook_is_not_duplicated(
 
     assert (first["fetched"], first["created"]) == (1, 0)
     assert (second["fetched"], second["created"]) == (1, 0)
-    assert await order_count(db_session) == 1
+    assert await order_count(db_session, store_id) == 1
 
 
 @pytest.mark.usefixtures("tasks_share_the_test_session")
@@ -319,7 +339,7 @@ async def test_a_store_with_order_sync_switched_off_is_left_alone(
 
     assert totals["stores"] == 0
     assert shop.order_queries == [] and shop.webhooks == {}
-    assert await order_count(db_session) == 0
+    assert await order_count(db_session, store_id) == 0
 
 
 @pytest.mark.usefixtures("tasks_share_the_test_session")
@@ -331,19 +351,26 @@ async def test_the_run_touches_only_the_bound_workspaces_stores(
 ) -> None:
     """Tenant isolation: the stores are found through the scoped repository,
     so a run for one workspace never reads or calls another's store."""
-    _, other_store = await connected_without_webhooks(
+    other_tenant, other_store = await connected_without_webhooks(
         client, monkeypatch, "https://other.example.com"
     )
     tenant_id, store_id = await connected_without_webhooks(client, monkeypatch)
     shop.orders = [woo_order(1)]
     shop.requests.clear()
+    before = await orders_anywhere(db_session)
 
     totals = await woo_tasks._import_for_tenant()
 
-    assert totals["stores"] == 1 and tenant_id
+    assert totals["stores"] == 1
+    # The other workspace's store was not called...
     assert {request.headers["host"] for request in shop.requests} == {"shop.example.com"}
-    orders = (await db_session.scalars(sa.select(Order))).all()
-    assert [order.external_id for order in orders] == [f"{store_id}:1"]
+    # ...the bound workspace got its one order...
+    assert await orders_of(db_session, tenant_id) == [f"{store_id}:1"]
+    # ...the other workspace got none, and neither did anyone else: the run
+    # added exactly one order row to the whole table.
+    assert await orders_of(db_session, other_tenant) == []
+    assert await order_count(db_session, other_store) == 0
+    assert await orders_anywhere(db_session) == before + 1
     assert webhook_secret_for(await load(db_session, other_store)) is None
 
 
@@ -357,13 +384,14 @@ async def test_one_unreachable_store_does_not_stop_the_others(
     monkeypatch.setattr(settings.woocommerce, "webhook_callback_base", LOCAL)
     owner = await register(client)
     good = await connect(client, owner, "https://shop.example.com")
-    await connect(client, owner, "https://down.example.com")
-    set_tenant_id(uuid.UUID(str(owner["identity"]["tenant"]["id"])))
+    down = await connect(client, owner, "https://down.example.com")
+    tenant_id = str(owner["identity"]["tenant"]["id"])
+    set_tenant_id(uuid.UUID(tenant_id))
     shop.orders = [woo_order(1)]
     shop.down_hosts = {"down.example.com"}
 
     totals = await woo_tasks._import_for_tenant()
 
     assert (totals["stores"], totals["failed"], totals["created"]) == (2, 1, 1)
-    orders = (await db_session.scalars(sa.select(Order))).all()
-    assert [order.external_id for order in orders] == [f"{good}:1"]
+    assert await orders_of(db_session, tenant_id) == [f"{good}:1"]
+    assert await order_count(db_session, down) == 0
