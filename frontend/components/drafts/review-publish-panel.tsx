@@ -64,6 +64,9 @@ type ReviewPublishPanelProps = {
   onRetrySave: () => void;
   publishError: string | null;
   publishOk: string | null;
+  /** A publish that is slow, or whose outcome is unknown. Shown as plain
+   * information, never as an error. */
+  publishNotice?: string | null;
   publishPending: boolean;
   publishResult: ShopifyPublishResult | null;
   /** The editor's lifecycle view of Shopify — see `lib/editor-lifecycle.ts`. */
@@ -177,6 +180,7 @@ export function ReviewPublishPanel({
   onRetrySave,
   publishError,
   publishOk,
+  publishNotice,
   publishPending,
   publishResult,
   shopify,
@@ -495,6 +499,11 @@ export function ReviewPublishPanel({
       {publishError ? (
         <Alert variant="destructive" data-testid="publish-error">
           <AlertDescription>{publishError}</AlertDescription>
+        </Alert>
+      ) : null}
+      {publishNotice ? (
+        <Alert data-testid="publish-notice" role="status" aria-live="polite">
+          <AlertDescription>{publishNotice}</AlertDescription>
         </Alert>
       ) : null}
       {publishOk ? (

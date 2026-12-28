@@ -12,7 +12,7 @@ import asyncio
 import pytest
 
 from app.core import redis as redis_module
-from app.core.redis import RedisPurpose, get_redis
+from app.core.redis import RedisPurpose, close_redis_clients, get_redis
 
 pytestmark = pytest.mark.unit
 
@@ -58,3 +58,31 @@ def test_purposes_are_independent() -> None:
 
     cache, rate = asyncio.run(both())
     assert cache != rate
+
+
+class _RecordingClient:
+    """Stands in for a client; records whether it was asked to close."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_closing_drops_another_loops_client_and_still_closes_its_own() -> None:
+    """Closing a connection whose loop is gone raises "Event loop is closed",
+    which also left every client after it open."""
+    stale, own = _RecordingClient(), _RecordingClient()
+    dead_loop = asyncio.new_event_loop()
+    dead_loop.close()
+
+    async def close() -> None:
+        redis_module._clients[RedisPurpose.SESSION] = (dead_loop, stale)  # type: ignore[assignment]
+        redis_module._clients[RedisPurpose.CACHE] = (asyncio.get_running_loop(), own)  # type: ignore[assignment]
+        await close_redis_clients()
+
+    asyncio.run(close())
+    assert not stale.closed
+    assert own.closed
+    assert redis_module._clients == {}

@@ -132,6 +132,65 @@ class TestTrustedProxies:
         assert resolved == "198.51.100.5"
 
 
+class TestBehindNginxAndTheTunnel:
+    """The production chain: Cloudflare Tunnel -> nginx -> this application.
+
+    The peer is nginx, inside the trusted Compose network. nginx overwrites
+    ``CF-Connecting-IP`` with the address it resolved: the visitor when the
+    request came from the tunnel, the socket peer when it did not. The header
+    values below are the ones nginx 1.27.5 was observed to send.
+    """
+
+    NGINX = "172.30.240.5"
+
+    def test_a_visitor_behind_the_tunnel_is_the_client(self, trusting: Any) -> None:
+        trusting("172.30.240.0/24")
+        headers = {
+            "cf-connecting-ip": "203.0.113.7",
+            "x-real-ip": "203.0.113.7",
+            # Cloudflare's chain, then nginx appending the address it resolved.
+            "x-forwarded-for": "203.0.113.7, 203.0.113.7",
+        }
+        assert resolve_client_ip(request_from(peer=self.NGINX, headers=headers)) == "203.0.113.7"
+
+    def test_two_visitors_are_two_clients(self, trusting: Any) -> None:
+        trusting("172.30.240.0/24")
+        resolved = {
+            resolve_client_ip(
+                request_from(
+                    peer=self.NGINX,
+                    headers={"cf-connecting-ip": address, "x-forwarded-for": address},
+                )
+            )
+            for address in ("203.0.113.7", "2001:db8::7")
+        }
+        assert resolved == {"203.0.113.7", "2001:db8::7"}
+
+    def test_a_forged_chain_prefix_does_not_displace_the_visitor(self, trusting: Any) -> None:
+        trusting("172.30.240.0/24")
+        headers = {
+            "cf-connecting-ip": "203.0.113.7",
+            "x-forwarded-for": "6.6.6.6, 203.0.113.7, 203.0.113.7",
+        }
+        assert resolve_client_ip(request_from(peer=self.NGINX, headers=headers)) == "203.0.113.7"
+
+    def test_a_caller_that_bypassed_the_tunnel_is_its_own_socket_address(
+        self, trusting: Any
+    ) -> None:
+        """nginx did not believe its header, so it reports the socket peer.
+
+        The caller sent ``CF-Connecting-IP: 203.0.113.99``; what reaches the
+        application is nginx's overwrite, and that is the identity.
+        """
+        trusting("172.30.240.0/24")
+        headers = {
+            "cf-connecting-ip": "172.30.240.77",
+            "x-real-ip": "172.30.240.77",
+            "x-forwarded-for": "172.30.240.77",
+        }
+        assert resolve_client_ip(request_from(peer=self.NGINX, headers=headers)) == "172.30.240.77"
+
+
 class TestAddressFamilies:
     def test_an_ipv6_peer_resolves(self) -> None:
         assert resolve_client_ip(request_from(peer="2001:db8::1")) == "2001:db8::1"

@@ -127,7 +127,9 @@ The routes live in the products router. The page goes through
 ## The task
 
 `category_import.run(tenant_id, batch_id)`, default queue, queued after the
-request commits.
+request commits. Its own time limits: 20 minutes soft, 22 minutes hard (see
+"Time limits" below). `category_import.sweep` runs every ten minutes and
+settles batches a task left unfinished (see "Interrupted batches").
 
 One row per chosen product in `category_import_items` (migration `0059`;
 there is no parent table, a batch is the rows sharing a `batch_id`).
@@ -135,7 +137,7 @@ there is no parent table, a batch is the rows sharing a `batch_id`).
 | State | Meaning |
 |---|---|
 | `queued` | not started |
-| `processing` | being worked on, or left there by a worker that died |
+| `processing` | being worked on, or left there by a worker that died. The task never picks such a row up; the sweep settles it |
 | `uploaded` | imported and created (or found) in WooCommerce as a draft |
 | `needs_attention` | imported as a draft; WooCommerce was not sent it, or refused it. Carries the reason |
 | `failed` | not imported. Carries the reason |
@@ -145,12 +147,19 @@ Per product, three short transactions: mark `processing`; import; upload and
 record. The import commits before the store is contacted, so a refused
 product is still a draft.
 
-**Idempotent.** Only `queued` and `processing` rows are worked on. The
-import updates the existing product. The publisher updates the store product
-it already created, found by its listing or, when the first response was
-lost, by SKU in the store. A second delivery cannot create a second
-WooCommerce product. In draft mode an update sends no status, so a product
-the merchant has published in WordPress in the meantime stays published.
+**Idempotent.** Only `queued` rows are started, and a row is taken with one
+conditional UPDATE (`queued` to `processing`), so two deliveries of the same
+batch never work on the same product. The import updates the existing
+product. The publisher updates the store product it already created, found
+by its listing or by SKU in the store. In draft mode an update sends no
+status, so a product the merchant has published in WordPress in the meantime
+stays published.
+
+Until 2026-12-24 a redelivered task also redid `processing` rows at once.
+That was the one way to a duplicate: the first delivery's write could still
+be running in the store when the second looked for the SKU and found
+nothing (production, 2026-12-18, duplicated variations after a timed-out
+write). A `processing` row is now left for the sweep.
 
 **A product's failure is recorded, not raised.** Retrying the task does not
 fix a product with several variants. Only a failure to record anything (the
@@ -158,6 +167,65 @@ database is unreachable) propagates to `BaseTask`'s retry.
 
 One product at a time: each is AliExpress calls plus several calls to the
 merchant's own hosting.
+
+### Time limits
+
+The task ran under the worker's defaults, 300 s soft and 360 s hard, against
+a median batch of 266 s. A batch on a slow day was killed part-way. A task
+killed at the hard limit is acknowledged, not delivered again, so its rows
+stayed as they were: one `processing`, the rest `queued`. That is the shape
+of the 24 rows found stuck in production on 2026-12-24 (1 `processing`, 23
+`queued`). The cause is inferred from the limits and that shape; the worker
+logs for those batches were not read.
+
+Also, the soft limit was caught by the `except Exception` that records a
+product's failure. The product in hand was recorded as failed with "Something
+went wrong", and the task carried on into the hard limit.
+
+Now:
+
+- **20 minutes soft, 22 minutes hard.** 25 products at the 95th percentile
+  (19.8 s) are about 500 s, and this leaves room for store writes that run
+  to their 180 s timeout. The ceiling is RabbitMQ: the delivery is
+  acknowledged when the task ends, and a consumer holding one for 30 minutes
+  has its channel closed.
+- **At the soft limit** the product in hand is closed with a reason and the
+  rest of the batch is queued as a new task. With a draft saved the product
+  becomes `needs_attention` (`upload_interrupted`), because the store may
+  have it. Without one it becomes `failed` (`import_timed_out`); the store
+  was never contacted. Each such task closes at least one product, so a
+  batch cannot circulate for ever.
+
+### Interrupted batches
+
+`category_import.sweep` runs every ten minutes. It goes through the trial
+and active workspaces one at a time, each under its own tenant context, and
+looks for batches that have unfinished rows and that nothing has changed for
+**30 minutes**. That is longer than the task's hard limit, so such a batch
+has no task alive, and any write the dead task had open in the store has
+ended.
+
+| Row | What the sweep does | Why |
+|---|---|---|
+| `processing`, draft saved | `needs_attention`, code `upload_interrupted` | The upload may have reached the store. It is not sent again unasked |
+| `processing`, no draft | back to `queued`; the batch is queued again | The import never committed and the store is only contacted after it does |
+| `queued` | the batch is queued again | Nothing was done for it |
+| either of the last two, created more than 6 hours ago | `failed`, code `import_interrupted` | Products should not appear in a store days after they were asked for, and a batch that keeps dying has to stop being resumed |
+
+- A product marked `upload_interrupted` can be sent from its draft by hand.
+  The publisher looks it up in the store by SKU first, so a product the
+  store already has is updated, not created again.
+- A batch queued again is marked as touched, so it is sent once per 30
+  minutes, not on every run while its message waits behind a busy queue.
+- Every change is a conditional UPDATE on the state it expects. A row a task
+  finished a moment earlier is not overwritten.
+- **Tenant safety.** The sweep adds no unscoped repository. Workspaces are
+  read from the `tenants` table (`TenantRepository.active_ids`, ids only);
+  the rows are read and changed through the tenant-scoped
+  `CategoryImportItemRepository`. Trade-off: one grouped query per workspace
+  every ten minutes, where a cross-tenant query would be one in total. That
+  query would need a class on the closed list in CLAUDE.md §4.
+- At most 50 stalled batches per workspace per run.
 
 ## How long a batch takes
 
@@ -189,11 +257,19 @@ Measured on production from the rows' own timestamps (`started_at`,
 ## Known limitations
 
 - Everything under "what is not verified" and "what a batch does today".
-- **A batch can stay "in progress".** If the broker is unreachable when the
-  request commits, the rows stay `queued`; if the task fails all its retries
-  mid-batch, a row stays `processing`. Nothing sweeps them. Starting again is
-  safe (nothing is duplicated), and products already imported show as
-  "Already uploaded".
+- **An interrupted batch waits up to about 40 minutes.** 30 quiet minutes
+  before it counts as stalled, and up to ten more for the next sweep. Until
+  then the page shows it in progress.
+- **An interrupted upload is not finished automatically.** The one product
+  that was being uploaded when a worker died ends as `needs_attention` and
+  has to be sent from its draft by hand. This is deliberate; see
+  "Interrupted batches".
+- **A product whose upload was interrupted shows as "Already uploaded" when
+  the page is browsed again**, because its draft exists. It is not offered
+  for a new batch.
+- **The sweep was tested on real Postgres with a faked store, not under a
+  broker.** That the soft time limit reaches the task as described was
+  tested by raising it in a unit test, not by a worker timing out.
 - **No list of past batches.** Progress is shown for the batch just started
   and is lost on leaving the page. The imports are in Import history; the
   drafts are in Drafts.
@@ -213,9 +289,17 @@ Measured on production from the rows' own timestamps (`started_at`,
   shape and on broken shapes; refusal detection; the 25 limit; tenant
   predicates on every query including the bulk state update; failure text;
   task registration and after-commit queueing.
+- `backend/tests/unit/test_category_import_sweep.py`: the tenant predicate on
+  every new query and bulk UPDATE; the limits and how they relate; the soft
+  limit not being recorded as a product's failure; the task closing the
+  product in hand and queueing only what is left; the sweep's schedule, its
+  per-workspace context, and one workspace's failure not stopping the rest.
 - `backend/tests/integration/test_category_import_api.py`: real Postgres via
   migrations, mocked AliExpress transport, in-memory WooCommerce. The task is
   driven through its coroutine on the test's loop with savepoints standing in
   for its transactions; Celery's synchronous entry point and the broker are
-  not exercised.
+  not exercised. Covers the sweep on real rows: a batch never picked up, a
+  product interrupted before and after its draft was saved, rows stuck for
+  days, a batch still being worked on, another workspace's batch, two
+  deliveries taking one product, and the time limit.
 - `frontend/tests/e2e/category-import.spec.ts`: the page against a mocked API.

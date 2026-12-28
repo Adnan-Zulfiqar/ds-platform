@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from celery import Celery
+from celery.schedules import crontab
 from celery.signals import (
     setup_logging,
     task_postrun,
@@ -223,6 +224,13 @@ celery_app.conf.update(
             "task": "ai.reconcile_pipeline_bulk_runs",
             "schedule": 60 * 5,
         },
+        # Category batches a deploy, a restart or a time limit left
+        # unfinished. Ten minutes: a batch counts as stalled only after 30
+        # quiet minutes, so a tighter schedule would find nothing sooner.
+        "category-import-sweep": {
+            "task": "category_import.sweep",
+            "schedule": 60 * 10,
+        },
         "automation-run": {
             "task": "automation.run",
             "schedule": 60 * 60,
@@ -246,6 +254,17 @@ celery_app.conf.update(
         "shopify-sync-orders": {
             "task": "shopify.sync_orders_all",
             "schedule": 60 * 60,
+        },
+        # WooCommerce orders, hourly, as the backstop for a webhook that was
+        # never registered, was switched off by the store, or was lost. The
+        # same run registers missing webhooks. At 17 minutes past by the
+        # clock, not "every 3600 s": the interval entries above are all
+        # counted from the moment beat started, so they fire together, and
+        # this one should not join that burst. They still coincide if beat
+        # happens to start at 17 past.
+        "woocommerce-import-orders": {
+            "task": "woocommerce.import_orders_all",
+            "schedule": crontab(minute="17"),
         },
         # Track F (D-017): AliExpress tracking numbers back to the stores.
         # Three hours: a supplier adds tracking days after placing, and each
