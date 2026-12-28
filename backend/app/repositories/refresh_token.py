@@ -62,15 +62,28 @@ class RefreshTokenRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_by_token(self, token: str) -> RefreshToken | None:
+    async def get_by_token(self, token: str, *, for_update: bool = False) -> RefreshToken | None:
         """Look up a token record by the presented token value.
 
         The token itself is never stored, so the lookup is by hash. Note this
         returns revoked and expired rows too — the caller must check
         ``is_usable()``. That is deliberate: distinguishing "no such token" from
         "a token that was revoked" is what makes reuse detection possible.
+
+        ``for_update`` locks the row until the transaction ends. Rotation uses
+        it so that two requests presenting the same token are decided one after
+        the other: without it both read the token as live, both rotate it, and
+        one cookie holder ends up with two live sessions.
         """
-        query = select(RefreshToken).where(RefreshToken.token_hash == hash_token(token))
+        return await self.get_by_hash(hash_token(token), for_update=for_update)
+
+    async def get_by_hash(
+        self, token_hash: str, *, for_update: bool = False
+    ) -> RefreshToken | None:
+        """Look up a token record by its stored fingerprint."""
+        query = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+        if for_update:
+            query = query.with_for_update()
         return (await self.session.execute(query)).scalar_one_or_none()
 
     async def create_for_user(

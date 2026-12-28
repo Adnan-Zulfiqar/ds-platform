@@ -1,3 +1,5 @@
+import type { Page } from "@playwright/test";
+
 import { expect, test } from "./fixtures/provider-isolation";
 
 import { acceptLegal } from "./helpers/auth";
@@ -152,7 +154,54 @@ test.describe("Forgot password page", () => {
   });
 });
 
+/**
+ * What the server says to a visitor with no session. Routed explicitly since
+ * 2026-12-24: an API that cannot be reached is no longer read as "signed
+ * out", so these tests state the refusal instead of relying on there being no
+ * backend to answer.
+ */
+async function refuseSessionRestore(page: Page): Promise<void> {
+  await page.route("**/api/v1/auth/refresh", (route) =>
+    route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({
+        code: "authentication_failed",
+        message: "A refresh token is required.",
+        details: [],
+        requestId: "e2e",
+      }),
+    }),
+  );
+}
+
 test.describe("Route protection", () => {
+  test.beforeEach(async ({ page }) => {
+    await refuseSessionRestore(page);
+  });
+
+  test("an outage while restoring the session does not show the sign-in page", async ({
+    page,
+  }) => {
+    // Registered after the refusal above, so it is the one that answers.
+    let healthy = false;
+    await page.route("**/api/v1/auth/refresh", (route) =>
+      healthy
+        ? route.fallback()
+        : route.fulfill({ status: 503, contentType: "application/json", body: "{}" }),
+    );
+
+    await page.goto("/dashboard");
+
+    await expect(page.getByTestId("session-unavailable")).toBeVisible();
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    // Once the server answers again, asking again gets its real verdict.
+    healthy = true;
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page).toHaveURL(/\/login/);
+  });
+
   test("redirects an unauthenticated visitor away from the dashboard", async ({
     page,
   }) => {

@@ -486,6 +486,13 @@ class SecuritySettings(_EnvFileSettings):
 
     access_token_ttl_minutes: int = Field(default=15, ge=1)
     refresh_token_ttl_days: int = Field(default=30, ge=1)
+    #: How long after a rotation the consumed refresh token is still answered
+    #: with an access token instead of being treated as theft. It exists for
+    #: one case: two tabs sharing the cookie renew at the same moment. Zero
+    #: turns the allowance off. Capped low on purpose: every second here is a
+    #: second in which a captured token can be replayed without ending the
+    #: user's sessions. See docs/Authentication.md, "Rotation grace".
+    refresh_reuse_grace_seconds: int = Field(default=10, ge=0, le=30)
 
     # --- Password policy ---------------------------------------------------
     #
