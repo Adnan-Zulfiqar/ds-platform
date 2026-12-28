@@ -121,7 +121,10 @@ cross-tenant data leak, which is the worst failure mode this platform has.
   module (review finding A-1 corrected the earlier "only two"):
   - request path: `TenantRepository` (the tenants table sits above the
     boundary) and `AuthenticationUserRepository` (login must find a user
-    before a tenant is known);
+    before a tenant is known).
+    `TenantRepository.active_ids` also gives scheduled jobs the ids of trial
+    and active workspaces to fan out over, ids only (approved by the owner
+    2026-12-28);
   - platform reference data, not tenant-owned: `RoleRepository`,
     `PromptRepository`, `FeatureFlagRepository` (the feature switches'
     platform-wide defaults; D-019);
