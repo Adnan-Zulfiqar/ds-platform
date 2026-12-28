@@ -54,8 +54,16 @@ class TestBeat:
     def test_the_health_window_outlasts_the_shortest_schedule(self, path: Path) -> None:
         from app.workers.celery_app import celery_app
 
+        # Interval entries only. The one clock-time entry (WooCommerce
+        # orders, hourly) is far longer than the window and has no length
+        # in seconds to compare.
         shortest_minutes = (
-            min(float(entry["schedule"]) for entry in celery_app.conf.beat_schedule.values()) / 60
+            min(
+                float(entry["schedule"])
+                for entry in celery_app.conf.beat_schedule.values()
+                if isinstance(entry["schedule"], int | float)
+            )
+            / 60
         )
         assert "-mmin -15" in _healthcheck_text(_service(path, "beat"))
         assert shortest_minutes < 15

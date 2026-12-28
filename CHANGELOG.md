@@ -48,6 +48,143 @@ production release.
   quota".
 - **Not verified:** against AliExpress. The `AppApiCallLimit` responses in the
   tests are hand-written.
+### Fixed - nginx kept sending requests to an address the backend no longer had
+
+- **Symptom (production, 2026-12-22):** the backend container was re-created,
+  came back on a new address, and nginx answered 502 for about 12 hours, until
+  it was restarted.
+- **Cause:** `server backend:8000;` and `server frontend:3000;` in
+  `nginx/nginx.conf` are resolved once, when nginx starts.
+- **Fix:** both upstreams use Docker's DNS (`resolver 127.0.0.11 valid=10s`)
+  with a shared `zone` and `server ... resolve`, which open-source nginx
+  supports from 1.27.3. `keepalive 32` is kept.
+- **Limits:** requests can still fail for up to about 10 seconds after a
+  container is re-created, until the cached answer expires. nginx now also
+  starts when a name does not resolve yet (it answers 502 until it does),
+  where it used to refuse to start.
+
+### Fixed - nginx rate-limited every visitor as one address
+
+- **Cause:** all traffic arrives through the Cloudflare Tunnel, so nginx saw
+  every visitor as the Docker gateway, and `limit_req` (30 r/s) and
+  `limit_conn` (20) were shared by everybody.
+- **Fix:** nginx reads the visitor from `CF-Connecting-IP`, but only when the
+  socket peer is the address in the new Compose setting `NGINX_TUNNEL_SOURCE`.
+  From any other peer the header is ignored. nginx also overwrites the
+  `CF-Connecting-IP` it passes to the API with the address it resolved, so the
+  API no longer receives a caller's own copy of that header.
+  `app/core/client_ip.py` is unchanged and resolves the same visitor as before.
+- **Needs a deployment step:** set `NGINX_TUNNEL_SOURCE` to the Compose
+  network's gateway on the production host and re-create the nginx container.
+  Unset, nothing is trusted and the limits stay shared, as they were. No
+  address is committed: it is a fact about one deployment, like
+  `SECURITY_TRUSTED_PROXIES` (`docs/PRODUCTION_SECURITY.md` section 7).
+- **Trade-offs:** another process on the Docker host that connects to nginx's
+  published port arrives from the same gateway and is trusted like the tunnel.
+  nginx's access log now records the visitor's address instead of the
+  gateway's.
+- **Verified:** against nginx 1.27.5 in throwaway containers: `nginx -t`
+  passes; a stub backend re-created on a new address was served again within
+  10 seconds with no reload, where the old configuration answered 502 until the
+  test ended; a second visitor got 12 of 12 requests through during a flood
+  from the first, where the old configuration refused 12 of 12; a caller that
+  was not the gateway could not set its address with a forged header. **Not
+  verified:** the production host, a real Cloudflare Tunnel, or the full
+  Compose stack.
+### Fixed - two tabs refreshing at the same moment signed the user out
+
+- **Symptom (production, 2026-12-23, twice):** `refresh_token_reuse_detected`
+  with 10 sessions each time, for a user who had the app open in two tabs.
+- **Cause:** every tab shares the refresh cookie. The slower of two
+  simultaneous renewals presented the token the faster one had just consumed,
+  and any reuse of a consumed token was treated as theft.
+- **Fix, server:** a token consumed by a rotation at most 10 seconds ago,
+  whose replacement is still live, is answered with an access token and no
+  refresh token (`SECURITY_REFRESH_REUSE_GRACE_SECONDS`, 0 disables, maximum
+  30). The refresh also locks the token row, so two requests presenting the
+  same token are decided one after the other.
+- **Fix, browser:** tabs take turns renewing through the Web Locks API, with
+  the server grace as the fallback. A session is ended only by a 401 or 403
+  from `/auth/refresh`; on a 5xx, a timeout or no network the user stays
+  signed in and sees "temporarily unavailable" with a retry, not the sign-in
+  page.
+- **Security trade-off:** a captured refresh token replayed within 10 seconds
+  of its legitimate use is no longer detected. It yields one access token
+  (15 minutes, not renewable) and no session. Reuse outside the window, of a
+  signed-out token, or after the replacement was revoked, still ends every
+  session. Detail: `docs/Authentication.md`, "Rotation grace".
+- **Also fixed, found while testing this:** the mass revocation on detected
+  reuse was rolled back with the failing request, so it logged the sessions as
+  terminated and left all of them live. It is now committed. **This makes
+  reuse detection end sessions for real for the first time**, including for a
+  browser that lost a refresh response in transit.
+- **Also fixed:** `close_redis_clients()` tried to close a client bound to
+  another, already closed event loop, which raised "Event loop is closed" and
+  left the rest open. It now drops such a client, the rule `get_redis()`
+  already follows.
+- **No schema change.** The rotation record is a Redis key with a 10-second
+  expiry. If Redis is unavailable the grace does not apply and reuse is
+  handled as before.
+- **Not verified:** the integration tests were not run on the development PC
+  (its database user cannot create the test database); the row lock has no
+  test with two real transactions.
+### Added - WooCommerce orders arrive without "Import recent orders"
+
+- **Symptom (production):** WooCommerce orders appeared only when someone
+  pressed "Import recent orders". Webhooks are registered on connect only
+  when `WOOCOMMERCE_WEBHOOK_CALLBACK_BASE` is https; production did not set
+  it, so the three connected stores have none, and nothing else imported.
+- **Webhooks for stores already connected:**
+  `WooCommerceConnectionService.ensure_webhooks` reads the store's webhook
+  list and changes only what is wrong. It creates what is missing, switches
+  one of ours back on, deletes a duplicate, and replaces one left at an old
+  address. Run again, it writes nothing. A webhook is ours when its delivery
+  URL ends in `/<tenant id>/<store id>`, so webhooks the store accepted but
+  this side never recorded are adopted, not doubled. No reconnect is needed.
+- **Hourly import:** `woocommerce.import_orders_all` runs at 17 minutes past
+  each hour and queues `woocommerce.import_orders_one` per workspace. That
+  task checks the webhooks of each connected WooCommerce store, then imports
+  its orders of the last two days. It is the same upsert as the webhook, so
+  an order is never added twice.
+- **Honoured:** a store with order sync switched off is skipped. A store
+  that is unreachable is logged and left for the next hour without stopping
+  the workspace's other stores.
+- **Tenant safety:** no unscoped repository was added. Workspaces come from
+  the `tenants` table (`TenantRepository.active_ids`, ids only); stores are
+  read through the scoped `StoreRepository` inside each workspace's context.
+  Trade-off: one small task per workspace per hour, also for workspaces with
+  no WooCommerce store.
+- **No schema change.**
+- **Deploy:** set `WOOCOMMERCE_WEBHOOK_CALLBACK_BASE` on the server and
+  restart the API, worker and beat; see
+  `docs/track-e/E7_W4B_WOOCOMMERCE_WEBHOOKS.md`. Without the setting the
+  hourly import still runs and webhooks stay unregistered.
+- **Not verified:** tested against a faked WooCommerce and real Postgres
+  only. Not run against a real store, a broker or beat, and not deployed.
+  The webhook receiver still ignores the order sync switch (listed in the
+  same document).
+### Fixed - WooCommerce publishes that succeeded were shown as failed
+
+- **Symptom (production, 1,116 publishes):** median 18.9 s, 95th percentile
+  30.0 s, longest 140 s. The browser gave up at 30 s and nginx at 60 s, so 218
+  publishes (one in five) looked failed although the server usually finished
+  them.
+- **Fix:** the browser waits 200 s and nginx 180 s, for this one call and
+  route only. When there is still no answer, the editor reads the listing
+  back: a first publish whose listing has appeared is shown as published; an
+  outcome that cannot be established is shown as a neutral "could not
+  confirm" notice, not as an error. The request is not repeated
+  automatically.
+- **No backend change and no API change.** The duplicate guards are as they
+  were: the product row lock for the whole publish, and the lookup by listing
+  and then by SKU before anything is created.
+- **Smaller fix on purpose.** The publish still runs inside the request.
+  Moving it to the Celery worker with a polled status needs a job table and
+  migration that nothing existing provides; the reasoning is in
+  `docs/track-e/E7_W2_WOOCOMMERCE_PUBLISH.md`.
+- **Limits:** Cloudflare, in front of nginx, has its own timeout (100 s on
+  most plans, not checked), so a longer publish still loses its answer and is
+  read back instead. A republish cannot be confirmed from the listing at all.
 
 ### Changed - Drafts and Products lists no longer load every variant and image
 

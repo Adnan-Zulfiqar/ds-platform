@@ -5,6 +5,11 @@ import axios, {
 } from "axios";
 
 import {
+  createSessionRefresher,
+  SERVICE_UNAVAILABLE_MESSAGE,
+  type RefreshOutcome,
+} from "@/lib/auth/session-refresh";
+import {
   clearAccessToken,
   getAccessToken,
   setAccessToken,
@@ -104,43 +109,40 @@ apiClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
 // ---------------------------------------------------------------------------
 
 /**
- * The in-flight refresh, if any.
+ * Renew this tab's session from the httpOnly refresh cookie.
+ *
+ * The one renewal path for the whole tab: the interceptor below uses it when a
+ * request is answered 401, and `restoreSession` uses it when the app boots, so
+ * the two cannot race each other.
  *
  * **Single-flight is essential, not an optimisation.** A dashboard typically
  * fires several requests at once; if the access token has expired they all
- * receive 401 simultaneously. Without this guard each would trigger its own
+ * receive 401 simultaneously. Without the guard each would trigger its own
  * refresh, and because refresh tokens *rotate*, the first would consume the
- * token and the rest would present an already-consumed one — which the server
- * correctly treats as theft and responds to by terminating every session.
+ * token and the rest would present an already-consumed one. The same collision
+ * between two *tabs* is handled by a cross-tab lock; see
+ * `lib/auth/session-refresh.ts`, which also decides what a failure means.
  *
- * In other words, omitting this does not merely waste requests: it logs the
- * user out.
+ * The session is ended (the access token cleared, which the auth provider
+ * turns into "signed out") only when the server refuses the refresh token.
+ * When the server could not be asked, the token held in memory is left alone.
  */
-let refreshInFlight: Promise<boolean> | null = null;
-
-async function refreshAccessToken(): Promise<boolean> {
-  refreshInFlight ??= (async () => {
-    try {
-      // A bare axios call, not `apiClient`: routing it through the instance
-      // would re-enter this interceptor on failure and recurse.
-      const { data } = await axios.post<AuthResponse>(
-        `${env.NEXT_PUBLIC_API_URL}/api/v1/auth/refresh`,
-        {},
-        { withCredentials: true, timeout: env.NEXT_PUBLIC_API_TIMEOUT_MS },
-      );
-      setAccessToken(data.tokens.accessToken, data.tokens.expiresIn);
-      return true;
-    } catch {
-      // The refresh token is expired, revoked, or absent. The session is over.
-      clearAccessToken();
-      return false;
-    } finally {
-      refreshInFlight = null;
-    }
-  })();
-
-  return refreshInFlight;
-}
+export const refreshSession: () => Promise<RefreshOutcome> = createSessionRefresher({
+  exchange: async () => {
+    // A bare axios call, not `apiClient`: routing it through the instance
+    // would re-enter the response interceptor on failure and recurse.
+    const { data } = await axios.post<AuthResponse>(
+      `${env.NEXT_PUBLIC_API_URL}/api/v1/auth/refresh`,
+      {},
+      { withCredentials: true, timeout: env.NEXT_PUBLIC_API_TIMEOUT_MS },
+    );
+    return data;
+  },
+  statusOf: (error) => (axios.isAxiosError(error) ? (error.response?.status ?? null) : null),
+  onRefreshed: (response) =>
+    setAccessToken(response.tokens.accessToken, response.tokens.expiresIn),
+  onRejected: clearAccessToken,
+});
 
 /** Endpoints that must never trigger a refresh attempt. */
 const NO_REFRESH_PATHS = ["/auth/login", "/auth/register", "/auth/refresh", "/auth/logout"];
@@ -158,8 +160,21 @@ apiClient.interceptors.response.use(
       // the retried request also returns 401.
       if (status === 401 && config && !config._retried && !isAuthEndpoint) {
         config._retried = true;
-        if (await refreshAccessToken()) {
+        const outcome = await refreshSession();
+        if (outcome.kind === "refreshed") {
           return apiClient(config);
+        }
+        if (outcome.kind === "unavailable") {
+          // Not the original 401: that would tell the caller the user must
+          // sign in, when all that is known is that renewal could not be
+          // attempted. Retryable, and the session is untouched.
+          return Promise.reject(
+            new ApiError({
+              code: "service_unavailable",
+              message: SERVICE_UNAVAILABLE_MESSAGE,
+              status: null,
+            }),
+          );
         }
       }
     }
