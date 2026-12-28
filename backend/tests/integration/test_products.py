@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import json
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -20,6 +22,9 @@ import pytest
 from fakeredis import aioredis as fake_aioredis
 from httpx import AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -28,6 +33,8 @@ from app.integrations.aliexpress import client as client_module
 from app.integrations.aliexpress import service as service_module
 from app.models.shopify import ListingSyncStatus, StoreListing
 from app.models.store import Store, StorePlatform, StoreStatus
+from app.repositories.product import ProductRepository
+from app.schemas.common import ListQueryParams
 from tests.integration.conftest import registration_payload
 
 pytestmark = pytest.mark.integration
@@ -543,6 +550,95 @@ def id_echoing_handler(request: httpx.Request) -> httpx.Response:
 
 
 CHECK_URL = "/api/v1/products/import/check"
+
+
+@contextmanager
+def recorded_selects() -> Iterator[list[str]]:
+    """Every ``SELECT`` sent to the database inside the block, on any
+    connection. What a list page reads is the cost a merchant waits for."""
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        yield statements
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+
+
+def _reads_rows_of(table: str, statements: list[str]) -> list[str]:
+    """Statements that select *from* a table, as opposed to counting it in a
+    subquery of the products query."""
+    return [s for s in statements if f"FROM {table}" in s and "FROM products" not in s]
+
+
+class TestListPagesLeaveVariantsAndImagesAlone:
+    """A list row shows a variant count, never the variants or the images.
+
+    ``Product.variants`` and ``Product.images`` load eagerly by default, so
+    before this each page read every variant and image of its products and
+    threw them away. Production data, 2026-12-22: 25 drafts brought 111
+    variants and 150 images with them, in two extra queries.
+    """
+
+    async def test_the_drafts_list_reads_no_variant_or_image_rows(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        headers = await connected_tenant(client, monkeypatch)
+        created = (
+            await client.post(IMPORT_URL, json={"externalId": REAL_PRODUCT_ID}, headers=headers)
+        ).json()
+        assert created["variants"] and created["images"]  # there is something to load
+
+        with recorded_selects() as statements:
+            response = await client.get("/api/v1/drafts", headers=headers)
+
+        assert response.status_code == 200
+        assert _reads_rows_of("product_variants", statements) == []
+        assert _reads_rows_of("product_images", statements) == []
+        # The page itself was read, and the count still comes with it.
+        assert any("FROM products" in s for s in statements)
+        row = next(d for d in response.json()["items"] if d["id"] == created["id"])
+        assert row["variantCount"] == len(created["variants"])
+
+    async def test_the_draft_detail_still_carries_variants_and_images(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The list's economy must not leak into the editor's read."""
+        headers = await connected_tenant(client, monkeypatch)
+        created = (
+            await client.post(IMPORT_URL, json={"externalId": REAL_PRODUCT_ID}, headers=headers)
+        ).json()
+
+        detail = (await client.get(f"/api/v1/drafts/{created['id']}", headers=headers)).json()
+
+        assert len(detail["variants"]) == len(created["variants"])
+        assert len(detail["images"]) == len(created["images"])
+
+    async def test_a_list_row_refuses_to_pretend_it_has_no_variants(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession
+    ) -> None:
+        """Reading ``variants`` from a list row is an error, not an empty
+        list: an empty list would read as "this product has no variants"."""
+        body = await register(client, companyName="List Rows Co", email="list-rows@example.com")
+        headers = auth_header(body)
+        patch_aliexpress(monkeypatch, supplier_handler)
+        await connect_aliexpress(client, headers)
+        created = (
+            await client.post(IMPORT_URL, json={"externalId": REAL_PRODUCT_ID}, headers=headers)
+        ).json()
+        set_tenant_id(uuid.UUID(body["identity"]["tenant"]["id"]))
+
+        rows, _total = await ProductRepository(db_session).list_drafts(
+            ListQueryParams(page=1, size=25)
+        )
+
+        product = next(p for p, _count in rows if str(p.id) == created["id"])
+        with pytest.raises(InvalidRequestError, match="variants"):
+            _ = product.variants
 
 
 class TestVariantCount:
