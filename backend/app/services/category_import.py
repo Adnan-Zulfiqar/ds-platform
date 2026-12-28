@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -83,6 +84,31 @@ _ACCESS_ERRORS = (
 
 _UNEXPECTED_MESSAGE = "Something went wrong with this product. Nothing was sent to the store."
 
+#: A product whose upload was cut short after its draft was saved. Whether
+#: the store received it is not known from here, so it is not sent again
+#: unasked. Sending it again by hand is safe: the publisher looks the product
+#: up in the store by SKU before it creates anything.
+UPLOAD_INTERRUPTED = (
+    "upload_interrupted",
+    "The upload to your store was interrupted before the store confirmed it, so the "
+    "store may or may not have this product. The draft is saved here. Check the store, "
+    "then open the draft and send it to WooCommerce. If the store already has the "
+    "product it is updated, not created a second time.",
+)
+#: A product that was never imported, in a batch too old to pick up again.
+IMPORT_INTERRUPTED = (
+    "import_interrupted",
+    "This product was not imported. The import was interrupted before it reached this "
+    "product and was not resumed in time. Nothing was sent to the store. Start the "
+    "import again to add it.",
+)
+#: A product the task was still importing when it ran out of time.
+IMPORT_TIMED_OUT = (
+    "import_timed_out",
+    "This product was not imported. The import ran out of time while working on it. "
+    "Nothing was sent to the store. Start the import again to add it.",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ListedProduct:
@@ -104,6 +130,18 @@ class ListedPage:
     page_size: int
     has_next: bool
     source: str
+
+
+@dataclass(frozen=True, slots=True)
+class StalledRecovery:
+    """What one sweep of a workspace decided."""
+
+    #: Batches that still have ``queued`` rows and need a task.
+    requeue: list[uuid.UUID]
+    #: Rows put back to ``queued``, marked for attention, and failed.
+    resumed: int
+    needs_attention: int
+    failed: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,14 +477,17 @@ class CategoryImportService(BaseService):
 
     # -- The task's steps, one transaction each -----------------------------
 
-    async def open_item_ids(self, batch_id: uuid.UUID) -> list[uuid.UUID]:
-        return await self.items.open_ids(batch_id)
+    async def queued_item_ids(self, batch_id: uuid.UUID) -> list[uuid.UUID]:
+        return await self.items.queued_ids(batch_id)
 
     async def begin_item(self, item_id: uuid.UUID) -> BatchItemWork | None:
+        """Take the row for this delivery, or ``None`` when another delivery
+        of the same batch got there first (or the row is gone)."""
+        if not await self.items.claim(item_id):
+            return None
         row = await self.items.get_by_id(item_id)
         if row is None:
             return None
-        await self.items.set_state(item_id, CategoryImportItemState.PROCESSING)
         return BatchItemWork(
             item_id=row.id,
             external_id=row.external_id,
@@ -516,10 +557,131 @@ class CategoryImportService(BaseService):
             error_type=type(exc).__name__,
         )
 
+    # -- Interrupted work ----------------------------------------------------
+
+    async def interrupt_item(self, item_id: uuid.UUID, *, timed_out: bool) -> str | None:
+        """Close a row whose work was cut short; returns the state it got,
+        or ``None`` when it was not ``processing`` any more.
+
+        A draft on the row means the upload may have started, so the store
+        may have the product: ``needs_attention``, never an automatic second
+        attempt. No draft means the import did not commit and the store was
+        never contacted: ``failed``.
+        """
+        code, message = UPLOAD_INTERRUPTED
+        if await self.items.transition(
+            item_id=item_id,
+            from_state=CategoryImportItemState.PROCESSING,
+            to_state=CategoryImportItemState.NEEDS_ATTENTION,
+            has_draft=True,
+            error_code=code,
+            error_message=message,
+            finished_at=datetime.now(UTC),
+        ):
+            return CategoryImportItemState.NEEDS_ATTENTION.value
+        code, message = IMPORT_TIMED_OUT if timed_out else IMPORT_INTERRUPTED
+        if await self.items.transition(
+            item_id=item_id,
+            from_state=CategoryImportItemState.PROCESSING,
+            to_state=CategoryImportItemState.FAILED,
+            has_draft=False,
+            error_code=code,
+            error_message=message,
+            finished_at=datetime.now(UTC),
+        ):
+            return CategoryImportItemState.FAILED.value
+        return None
+
+    async def recover_stalled(
+        self, *, quiet_seconds: int, resume_seconds: int, limit: int
+    ) -> StalledRecovery:
+        """Settle this workspace's batches that have unfinished rows and
+        that no task has touched for ``quiet_seconds``.
+
+        ``quiet_seconds`` must be longer than the task's hard time limit.
+        Then a quiet batch has no task alive, and any request it had open to
+        the store has long ended, so what is decided here is not racing a
+        write still in flight.
+
+        Per row:
+
+        * ``processing`` with a draft: the upload may have reached the
+          store. ``needs_attention`` with the reason. This is the one case
+          where the store's state is unknown, and it is not guessed at.
+        * ``processing`` without a draft, or ``queued``: nothing was sent to
+          the store, so it is safe to do again. Back to ``queued`` and the
+          batch is sent to the queue, while the row is younger than
+          ``resume_seconds``.
+        * the same, older: ``failed`` with the reason. A merchant should not
+          find products appearing in the store days after asking for them,
+          and a batch that keeps dying must stop being resumed at some point.
+        """
+        now = datetime.now(UTC)
+        requeue: list[uuid.UUID] = []
+        resumed = attention = failed = 0
+        for batch_id in await self.items.stalled_batch_ids(
+            quiet_seconds=quiet_seconds, limit=limit
+        ):
+            code, message = UPLOAD_INTERRUPTED
+            attention += await self.items.transition(
+                batch_id=batch_id,
+                from_state=CategoryImportItemState.PROCESSING,
+                to_state=CategoryImportItemState.NEEDS_ATTENTION,
+                has_draft=True,
+                quiet_seconds=quiet_seconds,
+                error_code=code,
+                error_message=message,
+                finished_at=now,
+            )
+            resumed += await self.items.transition(
+                batch_id=batch_id,
+                from_state=CategoryImportItemState.PROCESSING,
+                to_state=CategoryImportItemState.QUEUED,
+                has_draft=False,
+                quiet_seconds=quiet_seconds,
+                created_within_seconds=resume_seconds,
+                started_at=None,
+            )
+            code, message = IMPORT_INTERRUPTED
+            for state, has_draft in (
+                # Said again here so that a processing row with a draft can
+                # never be failed, whatever order these statements run in.
+                (CategoryImportItemState.PROCESSING, False),
+                (CategoryImportItemState.QUEUED, None),
+            ):
+                failed += await self.items.transition(
+                    batch_id=batch_id,
+                    from_state=state,
+                    to_state=CategoryImportItemState.FAILED,
+                    has_draft=has_draft,
+                    quiet_seconds=quiet_seconds,
+                    created_before_seconds=resume_seconds,
+                    error_code=code,
+                    error_message=message,
+                    finished_at=now,
+                )
+            if await self.items.touch_queued(batch_id):
+                requeue.append(batch_id)
+        if requeue or attention or failed or resumed:
+            self.logger.info(
+                "category_import_stalled_recovered",
+                requeued_batches=len(requeue),
+                resumed=resumed,
+                needs_attention=attention,
+                failed=failed,
+            )
+        return StalledRecovery(
+            requeue=requeue, resumed=resumed, needs_attention=attention, failed=failed
+        )
+
 
 __all__ = [
+    "IMPORT_INTERRUPTED",
+    "IMPORT_TIMED_OUT",
+    "UPLOAD_INTERRUPTED",
     "BatchItemWork",
     "CategoryImportService",
     "ListedPage",
     "ListedProduct",
+    "StalledRecovery",
 ]

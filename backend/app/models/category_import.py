@@ -45,10 +45,10 @@ class CategoryImportItemState(StrEnum):
     SKIPPED = "skipped"
 
 
-#: States the task still has work for. ``processing`` is included on purpose:
-#: a worker that died mid-product leaves the row there, and the redelivered
-#: task has to pick it up. The import and the publish are each idempotent, so
-#: doing a product again is safe.
+#: States a batch is not finished in. The task starts ``queued`` rows only.
+#: A ``processing`` row belongs to the delivery that took it; if that
+#: delivery died, the sweep (``category_import.sweep``) settles the row once
+#: the batch has been quiet long enough to know.
 CATEGORY_IMPORT_OPEN_STATES = (
     CategoryImportItemState.QUEUED.value,
     CategoryImportItemState.PROCESSING.value,
