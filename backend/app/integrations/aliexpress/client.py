@@ -23,7 +23,8 @@ vocabulary.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import re
+from typing import Any, Final
 
 import httpx
 
@@ -62,7 +63,33 @@ _TOKEN_EXPIRED_CODES = frozenset(
 _REFRESH_TOKEN_REJECTED_CODES = frozenset({"IllegalRefreshToken"})
 
 #: Codes that mean the caller is over quota.
-_RATE_LIMIT_CODES = frozenset({"7", "15", "ApiCallLimit", "AppCallLimit", "ServiceCallLimit"})
+#:
+#: ``AppApiCallLimit`` was missing until 2026-12-24. Production answered it 987
+#: times in 47 hours; each was recorded as ``aliexpress_invalid_response``,
+#: which is not retryable, so nothing waited and 1,074 imports failed on
+#: 2026-12-23.
+_RATE_LIMIT_CODES = frozenset(
+    {"7", "15", "ApiCallLimit", "AppCallLimit", "AppApiCallLimit", "ServiceCallLimit"}
+)
+
+#: How AliExpress states the wait, inside the message of the refusal. The one
+#: captured live is ``ApiCallLimit``: "Api access frequency exceeds the limit.
+#: this ban will last 1 seconds" (``tests/fixtures/aliexpress/
+#: commissionorder_list_live.json``).
+_STATED_BAN: Final = re.compile(r"ban will last (\d+) seconds?", re.IGNORECASE)
+
+#: The wait assumed when a refusal states none. **An estimate, and marked as
+#: one on the error.**
+#:
+#: Nothing in this repository says how long ``AppApiCallLimit`` lasts: no
+#: captured response, no AliExpress document, and the message was never logged.
+#: It may be a per-second frequency limit like ``ApiCallLimit`` or a cap that
+#: reopens once a day. So the estimate is only the *first* wait: a background
+#: task doubles it on each further refusal (``app/workers/base.py``), which
+#: costs a per-second limit one minute and keeps a long cap from being asked
+#: twelve times in twelve minutes. Sixty seconds because that is this
+#: platform's own quota window, the one figure already in use here.
+UNSTATED_RATE_LIMIT_WAIT_SECONDS: Final = 60
 
 #: Codes that indicate bad credentials rather than an expired token.
 _AUTH_ERROR_CODES = frozenset(
@@ -195,10 +222,22 @@ class AliExpressClient:
                     base_seconds=self._config.retry_backoff_seconds,
                     max_seconds=self._config.retry_backoff_max_seconds,
                 )
-                # A rate limit response carries its own wait, which is
-                # authoritative — backing off for less simply fails again.
-                if isinstance(exc, AliExpressRateLimitError) and exc.retry_after_seconds:
-                    delay = max(delay, float(exc.retry_after_seconds))
+                if isinstance(exc, AliExpressRateLimitError):
+                    wait = exc.retry_after_seconds
+                    # Not waited out here. An unstated limit may be a cap that
+                    # stays shut for hours, and repeating the call a few
+                    # seconds apart only adds refused calls; a stated wait
+                    # longer than the backoff ceiling would hold a request or
+                    # a worker asleep. The caller decides: a task is
+                    # rescheduled, a request tells the merchant to retry.
+                    if exc.retry_after_is_estimate or (
+                        wait is not None and wait > self._config.retry_backoff_max_seconds
+                    ):
+                        raise
+                    # A stated wait is authoritative: backing off for less
+                    # simply fails again.
+                    if wait:
+                        delay = max(delay, float(wait))
 
                 logger.warning(
                     "aliexpress_retrying",
@@ -252,10 +291,10 @@ class AliExpressClient:
             raise AliExpressUnavailableError()
 
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise AliExpressRateLimitError(
-                retry_after_seconds=int(retry_after) if retry_after else None
-            )
+            retry_after = (response.headers.get("Retry-After") or "").strip()
+            # Seconds only. The header may also be an HTTP date, which is read
+            # as "no wait stated" rather than guessed at.
+            raise _rate_limited(int(retry_after) if retry_after.isdigit() else None)
 
         try:
             body = response.json()
@@ -324,7 +363,17 @@ class AliExpressClient:
         if codes & _TOKEN_EXPIRED_CODES:
             return AliExpressTokenExpiredError(upstream_code=error.code)
         if codes & _RATE_LIMIT_CODES:
-            return AliExpressRateLimitError(upstream_code=error.code)
+            stated = _stated_ban_seconds(error.message, error.sub_message)
+            # Logged so the next occurrence says what kind of limit it is: a
+            # one-second ban and a ban of hours need different handling, and
+            # the message that tells them apart was not recorded before.
+            logger.warning(
+                "aliexpress_rate_limited_upstream",
+                operation=operation,
+                upstream_code=error.code,
+                stated_wait_seconds=stated,
+            )
+            return _rate_limited(stated, upstream_code=error.code)
         if codes & _AUTH_ERROR_CODES:
             return AliExpressAuthError(upstream_code=error.code)
 
@@ -333,4 +382,32 @@ class AliExpressClient:
         )
 
 
-__all__ = ["AliExpressClient"]
+def _stated_ban_seconds(*messages: str | None) -> int | None:
+    """The wait AliExpress wrote into its refusal, or ``None``."""
+    for message in messages:
+        match = _STATED_BAN.search(message or "")
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _rate_limited(
+    stated_seconds: int | None, *, upstream_code: str | None = None
+) -> AliExpressRateLimitError:
+    """A refusal from AliExpress itself, with its stated wait or the estimate.
+
+    Every such refusal carries a wait, so a background task always waits it
+    out instead of spending its three ordinary retries within seconds.
+    """
+    if stated_seconds is not None and stated_seconds > 0:
+        return AliExpressRateLimitError(
+            retry_after_seconds=stated_seconds, upstream_code=upstream_code
+        )
+    return AliExpressRateLimitError(
+        retry_after_seconds=UNSTATED_RATE_LIMIT_WAIT_SECONDS,
+        retry_after_is_estimate=True,
+        upstream_code=upstream_code,
+    )
+
+
+__all__ = ["UNSTATED_RATE_LIMIT_WAIT_SECONDS", "AliExpressClient"]

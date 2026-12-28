@@ -10,6 +10,45 @@ production release.
 
 ## [Unreleased]
 
+### Fixed - AliExpress's `AppApiCallLimit` was treated as a broken response and never waited out
+
+- **Symptom (production):** 987 `AppApiCallLimit` answers in one 47-hour
+  period, each recorded as `aliexpress_invalid_response`; 1,074 imports
+  failed on 2026-12-23.
+- **Cause:** the code was missing from the client's list of quota codes, so
+  it fell through to the non-retryable "invalid response" error. From the
+  code, the same misreading made `products.sync_one` mark the product
+  `unavailable`; whether that happened in production was not checked.
+- **Fix:** `AppApiCallLimit` is an `AliExpressRateLimitError`
+  (`aliexpress_rate_limited`). Every refusal from AliExpress now carries a
+  wait, so a background task waits (`BaseTask.retry`, PR 125) instead of
+  spending 3 retries within seconds:
+  - the wait AliExpress states in its message ("this ban will last N
+    seconds") or in `Retry-After`, when it states one;
+  - otherwise 60 seconds, marked as an estimate, which a task doubles on each
+    further refusal.
+  No single wait is longer than 15 minutes.
+- **Per second or per day? Not known.** `ApiCallLimit` is per second (a
+  captured response says the ban lasts 1 second). Nothing in the repository
+  says what `AppApiCallLimit` is, and its message was never logged. The
+  doubling wait covers both: a per-second limit costs one minute; a long cap
+  is asked 12 times over about 2 hours 15 minutes, not 12 times in 12
+  minutes, and then the task fails with the right reason. The refusal is now
+  logged with the wait it stated (`aliexpress_rate_limited_upstream`), so the
+  next occurrence answers the question.
+- **Category import:** a product refused for quota goes back to `queued` and
+  the batch is run again after the wait. It used to be `failed` for good,
+  and the task spent one refused call on every remaining product.
+- **Trade-offs:** a refusal that states no wait is no longer repeated inside
+  the client, so a merchant's own import request fails at once with
+  `aliexpress_rate_limited` where it was retried for a few seconds. If the
+  limit is a daily cap, tasks still give up after about 2 hours 15 minutes;
+  nothing waits for the next day. Details and the other limits:
+  `docs/ALIEXPRESS_INTEGRATION.md`, "When AliExpress itself refuses for
+  quota".
+- **Not verified:** against AliExpress. The `AppApiCallLimit` responses in the
+  tests are hand-written.
+
 ### Changed - imported products are no longer resynced from AliExpress on a schedule (owner decision 2026-12-22)
 
 - **Why:** "once imported, done; only check when the user asks." The

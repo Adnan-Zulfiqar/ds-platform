@@ -36,6 +36,7 @@ from app.repositories.product import ProductRepository
 from app.schemas.category_import import CategoryImportStartRequest
 from app.services.category_import import _failure
 from app.tasks import category_import as tasks
+from app.workers.base import QUOTA_WAIT_MAX_RETRIES
 from app.workers.celery_app import celery_app
 
 pytestmark = pytest.mark.unit
@@ -261,6 +262,31 @@ class TestTask:
     def test_the_task_is_registered_and_imported_by_the_worker(self) -> None:
         assert tasks.run_category_import.name == "category_import.run"
         assert "app.tasks.category_import" in celery_app.conf.imports
+
+    @pytest.mark.parametrize(
+        ("retries", "may_wait"),
+        [(0, True), (QUOTA_WAIT_MAX_RETRIES - 1, True), (QUOTA_WAIT_MAX_RETRIES, False)],
+    )
+    def test_a_spent_quota_is_waited_for_only_while_the_task_has_waits_left(
+        self, monkeypatch: pytest.MonkeyPatch, retries: int, may_wait: bool
+    ) -> None:
+        """On its last run the task must record the refusal on the row: a
+        raise nobody retries would leave the batch ``queued`` for good."""
+        seen: dict[str, Any] = {}
+
+        async def batch(_tenant: uuid.UUID, _batch: uuid.UUID, *, may_wait: bool) -> dict[str, Any]:
+            seen["may_wait"] = may_wait
+            return {}
+
+        monkeypatch.setattr(tasks, "_process_batch", batch)
+        task = tasks.run_category_import
+        task.push_request(retries=retries)
+        try:
+            task.run(str(uuid.uuid4()), str(uuid.uuid4()))
+        finally:
+            task.pop_request()
+
+        assert seen == {"may_wait": may_wait}
 
     def test_the_task_is_queued_only_once_the_rows_are_committed(
         self, tenant_id: uuid.UUID, monkeypatch: pytest.MonkeyPatch

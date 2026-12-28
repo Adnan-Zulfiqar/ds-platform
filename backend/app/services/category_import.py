@@ -489,6 +489,22 @@ class CategoryImportService(BaseService):
             error_message=None,
         )
 
+    async def requeue_item(self, work: BatchItemWork) -> None:
+        """Put a row the task could not start on back to ``queued``.
+
+        For a refusal that is about the moment, not the product (the supplier
+        quota is spent). ``only_if_open`` for the same reason as a failure: a
+        second delivery that has already finished the product keeps its
+        result.
+        """
+        await self.items.set_state(
+            work.item_id,
+            CategoryImportItemState.QUEUED,
+            only_if_open=True,
+            started_at=None,
+            finished_at=None,
+        )
+
     async def record_failure(
         self,
         work: BatchItemWork,
