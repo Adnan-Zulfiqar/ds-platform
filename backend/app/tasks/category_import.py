@@ -19,9 +19,10 @@ from sqlalchemy import event
 from app.core.context import clear_context, require_tenant_id, set_tenant_id
 from app.core.logging import get_logger
 from app.database.session import transaction
+from app.integrations.aliexpress.exceptions import AliExpressRateLimitError
 from app.repositories.tenant import TenantRepository
 from app.services.category_import import BatchItemWork, CategoryImportService
-from app.workers.base import BaseTask
+from app.workers.base import QUOTA_WAIT_MAX_RETRIES, BaseTask, quota_wait_seconds
 from app.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
@@ -71,7 +72,20 @@ def _run(coro: Coroutine[Any, Any, _T]) -> _T:
     return asyncio.run(coro)
 
 
-async def _process_item(item_id: uuid.UUID, progress: BatchProgress | None = None) -> str:
+def _is_a_quota_wait(exc: Exception) -> bool:
+    """Whether ``exc`` is AliExpress saying "not now" with a wait attached.
+
+    The wait matters: a refusal that names none gets only the three ordinary
+    retries, which this task's twelve-wait budget would not notice running
+    out, so it is recorded on the row rather than risk a row left ``queued``
+    for good.
+    """
+    return isinstance(exc, AliExpressRateLimitError) and quota_wait_seconds(exc) is not None
+
+
+async def _process_item(
+    item_id: uuid.UUID, progress: BatchProgress | None = None, *, may_wait: bool = False
+) -> str:
     """Import one product, then send it to the store.
 
     Three short transactions rather than one. The import is committed before
@@ -83,6 +97,16 @@ async def _process_item(item_id: uuid.UUID, progress: BatchProgress | None = Non
     retrying the whole task would not fix a product with several variants or
     a listing AliExpress no longer has. Only a failure to record anything at
     all (the database is unreachable) propagates, and ``BaseTask`` retries.
+
+    The one exception is AliExpress refusing the import because its quota is
+    spent. That says nothing about the product, and the next product would be
+    refused the same way, so with ``may_wait`` the row goes back to ``queued``
+    (only while nothing is imported yet: the import is the step that talks to
+    AliExpress, and a row that has a draft has something to show)
+    and the refusal is raised: ``BaseTask`` reschedules the task after the
+    wait, and the rerun takes up this row and the ones after it. Before
+    2026-12-24 the row was recorded as ``failed`` for good and the task went
+    on to spend one refused call on every remaining product.
 
     The soft time limit is not a failure of the product and is not recorded
     as one. It ends the batch; see ``run_category_import``.
@@ -104,6 +128,10 @@ async def _process_item(item_id: uuid.UUID, progress: BatchProgress | None = Non
     except SoftTimeLimitExceeded:
         raise
     except Exception as exc:  # recorded on the row; see the docstring
+        if may_wait and product_id is None and _is_a_quota_wait(exc):
+            async with transaction() as session:
+                await CategoryImportService(session).requeue_item(work)
+            raise
         async with transaction() as session:
             await CategoryImportService(session).record_failure(work, exc, product_id=product_id)
         outcome = "needs_attention" if product_id is not None else "failed"
@@ -115,15 +143,23 @@ async def _process_item(item_id: uuid.UUID, progress: BatchProgress | None = Non
 
 
 async def _process_batch(
-    tenant_id: uuid.UUID, batch_id: uuid.UUID, progress: BatchProgress | None = None
+    tenant_id: uuid.UUID,
+    batch_id: uuid.UUID,
+    progress: BatchProgress | None = None,
+    *,
+    may_wait: bool = False,
 ) -> dict[str, Any]:
+    """``may_wait``: whether a spent AliExpress quota ends this run early so
+    the task can be rescheduled, rather than failing the product. False once
+    the task has no waits left, so a batch always ends with every row in a
+    final state instead of ``queued`` for good."""
     set_tenant_id(tenant_id)
     try:
         async with transaction() as session:
             item_ids = await CategoryImportService(session).queued_item_ids(batch_id)
         counts: dict[str, int] = {}
         for item_id in item_ids:
-            outcome = await _process_item(item_id, progress)
+            outcome = await _process_item(item_id, progress, may_wait=may_wait)
             counts[outcome] = counts.get(outcome, 0) + 1
         logger.info("category_import_finished", batch_id=str(batch_id), **counts)
         return {"batch_id": str(batch_id), "processed": len(item_ids), **counts}
@@ -188,7 +224,14 @@ def run_category_import(self: Any, tenant_id: str, batch_id: str, **_: Any) -> d
     tenant, batch = uuid.UUID(tenant_id), uuid.UUID(batch_id)
     progress = BatchProgress()
     try:
-        return _run(_process_batch(tenant, batch, progress))
+        return _run(
+            _process_batch(
+                tenant,
+                batch,
+                progress,
+                may_wait=self.request.retries < QUOTA_WAIT_MAX_RETRIES,
+            )
+        )
     except SoftTimeLimitExceeded:
         logger.warning(
             "category_import_time_limit",

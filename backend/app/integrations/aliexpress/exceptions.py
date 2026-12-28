@@ -68,6 +68,11 @@ class AliExpressRateLimitError(AliExpressError):
     Retryable, but only after waiting. ``retry_after_seconds`` carries the delay
     when the response or our own limiter supplies one; retrying immediately
     would deepen the problem.
+
+    ``retry_after_is_estimate`` is true when AliExpress refused without saying
+    for how long and the delay is this platform's assumption. Whoever waits
+    must then lengthen the wait on each further refusal, because the limit
+    may be one that does not reopen for hours.
     """
 
     code = "aliexpress_rate_limited"
@@ -79,11 +84,13 @@ class AliExpressRateLimitError(AliExpressError):
         message: str | None = None,
         *,
         retry_after_seconds: int | None = None,
+        retry_after_is_estimate: bool = False,
         upstream_code: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, upstream_code=upstream_code, details=details)
         self.retry_after_seconds = retry_after_seconds
+        self.retry_after_is_estimate = retry_after_is_estimate
 
 
 class AliExpressAuthError(AliExpressError):

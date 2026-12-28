@@ -247,7 +247,9 @@ class TestSoftTimeLimit:
         stopped: list[tuple[Any, ...]] = []
         queued: list[tuple[str, ...]] = []
 
-        async def process(_tenant: Any, _batch: Any, progress: tasks.BatchProgress) -> None:
+        async def process(
+            _tenant: Any, _batch: Any, progress: tasks.BatchProgress, **_: Any
+        ) -> None:
             progress.item_id = item_id
             raise SoftTimeLimitExceeded()
 

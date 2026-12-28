@@ -379,6 +379,42 @@ ordinary 3 retries. Before 2026-12-22 the refusal went through the ordinary
 exponential backoff: three retries within a few seconds, all inside the same
 window, then `task_failed_permanently`.
 
+### When AliExpress itself refuses for quota
+
+The codes read as "over quota" are `7`, `15`, `ApiCallLimit`, `AppCallLimit`,
+`AppApiCallLimit` and `ServiceCallLimit`, and an HTTP 429. `AppApiCallLimit`
+was missing until 2026-12-24: production answered it 987 times in 47 hours,
+each was recorded as `aliexpress_invalid_response` (not retryable), and 1,074
+imports failed on 2026-12-23.
+
+**How long the limit lasts is read from the refusal, not assumed.**
+
+| The refusal | Wait reported | In the client | In a background task |
+|---|---|---|---|
+| states a ban of up to 30 seconds ("this ban will last N seconds", or `Retry-After`) | that ban | slept through and the call repeated, up to 3 times | that ban, if the client gave up |
+| states a longer ban | that ban | raised at once | that ban, at most 15 minutes at a time |
+| states nothing | 60 seconds, **marked as an estimate** | raised at once: one call, no repeats | 60 seconds, doubling on each further refusal, at most 15 minutes |
+
+**What is known and what is not.** `ApiCallLimit` is a per-second frequency
+limit: the response captured live says "Api access frequency exceeds the
+limit. this ban will last 1 seconds"
+(`backend/tests/fixtures/aliexpress/commissionorder_list_live.json`). For
+`AppApiCallLimit` nothing in this repository says: no response was captured,
+no AliExpress document is recorded, and the log line did not include the
+message. It may be the same kind of limit or a cap that reopens once a day.
+The doubling wait is the answer to not knowing: a per-second limit costs one
+minute, and a cap that lasts hours is asked 12 times over about 2 hours 15
+minutes (60, 120, 240, 480 seconds, then 8 times 15 minutes) instead of 12
+times in 12 minutes. After the 12th the task fails permanently, now with
+`aliexpress_rate_limited` as the reason.
+
+Each such refusal is now logged as `aliexpress_rate_limited_upstream` with
+`upstream_code` and `stated_wait_seconds` (empty when none was stated), so the
+worker log of the next occurrence settles which kind of limit it is.
+
+On a request path (a merchant importing one product) the refusal is not
+waited for: the merchant gets `aliexpress_rate_limited` and retries.
+
 ### Imported products are not resynced on a schedule
 
 Owner decision, 2026-12-22: a product is imported once. Its price, stock and
@@ -399,8 +435,21 @@ Known limitations:
 - Quota waits and ordinary failures share Celery's one retry counter. A task
   that has waited for the quota more than 3 times and then fails for another
   reason is not retried again.
-- A rate-limit answer from AliExpress itself that carries no `Retry-After`
-  names no wait, so it still gets the ordinary backoff and 3 retries.
+- A refusal from AliExpress that states no wait gets an estimated one (see
+  "When AliExpress itself refuses for quota"). If `AppApiCallLimit` turns out
+  to be a daily cap, a task still asks 12 times and then fails; it does not
+  wait for the cap to reopen.
+- No single wait is longer than 15 minutes (`QUOTA_WAIT_MAX_SECONDS`): a
+  waiting task is a delivery RabbitMQ holds unacknowledged, and its
+  `consumer_timeout` (30 minutes by default, from RabbitMQ's documentation,
+  not measured on this stack) closes the channel past that. A stated ban
+  longer than 15 minutes is therefore asked again early.
+- A refusal with no stated wait is no longer repeated inside the client, so a
+  merchant's own request fails at once where it used to be retried for a few
+  seconds.
+- Each refused attempt at an import records its own failed row in Import
+  history (read from `ProductImportService._fail`, not observed), so a
+  product that waits several times shows several.
 - A manual inventory sync and the automation runner refresh products in a
   loop inside one request or task and are not paced. Past the quota, the
   remaining products in that run are recorded as failed for that run, and a

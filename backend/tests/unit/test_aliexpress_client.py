@@ -463,6 +463,172 @@ class TestRetries:
         assert attempts == 1
 
 
+def _refusing(body: dict[str, Any], *, status: int = 200, headers: dict[str, str] | None = None):
+    """A handler that always refuses, and the number of times it was asked."""
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(status, json=body, headers=headers)
+
+    return handler, asked
+
+
+#: Hand-written; see ``TestQuotaRefusedByAliExpress``.
+_APP_LIMIT: dict[str, Any] = {
+    "error_response": {"type": "ISV", "code": "AppApiCallLimit", "request_id": "r-1"}
+}
+
+
+class TestQuotaRefusedByAliExpress:
+    """Production, 47 hours to 2026-12-23: 987 ``AppApiCallLimit`` answers were
+    recorded as ``aliexpress_invalid_response`` and never waited out.
+
+    **The ``AppApiCallLimit`` bodies here are hand-written.** No real one has
+    been captured, so these tests show what the client does with the code, not
+    what AliExpress writes next to it. The ``ApiCallLimit`` message is the
+    captured one (``tests/fixtures/aliexpress/commissionorder_list_live.json``).
+    """
+
+    async def test_the_app_quota_code_is_a_rate_limit_not_an_invalid_response(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handler, _asked = _refusing(_APP_LIMIT)
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError) as refused:
+            await build().call("aliexpress.ds.product.get")
+
+        assert refused.value.code == "aliexpress_rate_limited"
+        assert refused.value.upstream_code == "AppApiCallLimit"
+        assert refused.value.retryable is True
+
+    async def test_a_refusal_that_states_no_wait_still_names_one_and_says_it_is_a_guess(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a wait a task falls back to three retries within seconds."""
+        handler, _asked = _refusing(_APP_LIMIT)
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError) as refused:
+            await build().call("aliexpress.ds.product.get")
+
+        assert refused.value.retry_after_seconds == client_module.UNSTATED_RATE_LIMIT_WAIT_SECONDS
+        assert refused.value.retry_after_is_estimate is True
+
+    async def test_a_limit_of_unknown_length_is_asked_once_not_hammered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """It may be a cap that stays shut for hours; repeating the call a few
+        seconds apart would only add refused calls."""
+        handler, asked = _refusing(_APP_LIMIT)
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError):
+            await build().call("aliexpress.ds.product.get")
+
+        assert len(asked) == 1
+
+    async def test_the_wait_aliexpress_states_is_the_wait_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handler, asked = _refusing(
+            {
+                "error_response": {
+                    "type": "ISV",
+                    "code": "ApiCallLimit",
+                    "msg": "Api access frequency exceeds the limit. this ban will last 1 seconds",
+                    "request_id": "2140d6a517855321087302643",
+                }
+            }
+        )
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError) as refused:
+            await build().call("aliexpress.ds.commissionorder.listbyindex")
+
+        assert refused.value.retry_after_seconds == 1
+        assert refused.value.retry_after_is_estimate is False
+        # A one-second ban is worth waiting out in place.
+        assert len(asked) > 1
+
+    async def test_a_short_stated_ban_is_slept_through_before_asking_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        slept: list[float] = []
+
+        async def record(seconds: float) -> None:
+            slept.append(seconds)
+
+        monkeypatch.setattr(client_module.asyncio, "sleep", record)
+        handler, _asked = _refusing(
+            {"error_response": {"code": "ApiCallLimit", "msg": "this ban will last 7 seconds"}}
+        )
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError):
+            await build().call("aliexpress.test")
+
+        assert slept and min(slept) >= 7
+
+    async def test_a_long_stated_ban_is_handed_to_the_caller_not_slept_through(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An hour asleep inside a request or a worker helps nobody."""
+        slept: list[float] = []
+
+        async def record(seconds: float) -> None:
+            slept.append(seconds)
+
+        monkeypatch.setattr(client_module.asyncio, "sleep", record)
+        handler, asked = _refusing(
+            {
+                "error_response": {
+                    "code": "AppApiCallLimit",
+                    "msg": "this ban will last 3600 seconds",
+                }
+            }
+        )
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError) as refused:
+            await build().call("aliexpress.test")
+
+        assert refused.value.retry_after_seconds == 3600
+        assert refused.value.retry_after_is_estimate is False
+        assert len(asked) == 1 and slept == []
+
+    @pytest.mark.parametrize(
+        ("headers", "seconds", "estimate"),
+        [
+            ({"Retry-After": "7"}, 7, False),
+            ({}, client_module.UNSTATED_RATE_LIMIT_WAIT_SECONDS, True),
+            # An HTTP date is a legal Retry-After; it is not read as seconds.
+            (
+                {"Retry-After": "Wed, 23 Dec 2026 07:28:00 GMT"},
+                client_module.UNSTATED_RATE_LIMIT_WAIT_SECONDS,
+                True,
+            ),
+        ],
+        ids=["seconds", "absent", "http-date"],
+    )
+    async def test_an_http_429_reports_its_header_or_the_estimate(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        headers: dict[str, str],
+        seconds: int,
+        estimate: bool,
+    ) -> None:
+        handler, _asked = _refusing({}, status=429, headers=headers)
+        monkeypatch.setattr(client_module.httpx, "AsyncClient", mock_client(handler))
+
+        with pytest.raises(AliExpressRateLimitError) as refused:
+            await build().call("aliexpress.test")
+
+        assert refused.value.retry_after_seconds == seconds
+        assert refused.value.retry_after_is_estimate is estimate
+
+
 class TestBackoff:
     def test_backoff_grows_with_each_attempt(self) -> None:
         # Jittered, so compare ceilings across many samples rather than one pair.

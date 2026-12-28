@@ -143,6 +143,20 @@ there is no parent table, a batch is the rows sharing a `batch_id`).
 | `failed` | not imported. Carries the reason |
 | `skipped` | already in the workspace when the batch started |
 
+A product AliExpress refuses because its quota is spent is **not** `failed`.
+The row goes back to `queued`, the task stops there without asking for the
+products after it, and it is run again after the wait (see "When AliExpress
+itself refuses for quota" in `ALIEXPRESS_INTEGRATION.md`). Only when the task
+has used all 12 waits are the remaining rows closed as `failed` with
+`aliexpress_rate_limited`, so a batch never stays in progress for that reason.
+
+The wait and the sweep do not collide. A waiting row is `queued`, not
+`processing`, and each attempt changes it, at most 15 minutes apart, so the
+batch is never quiet for the sweep's 30 minutes. If the rescheduled task is
+lost, the sweep finds the batch quiet and sends it again like any other
+queued batch. All 12 waits take about 2 hours 15 minutes, inside the 6-hour
+window after which the sweep fails a row instead of resuming it.
+
 Per product, three short transactions: mark `processing`; import; upload and
 record. The import commits before the store is contacted, so a refused
 product is still a draft.
@@ -288,7 +302,8 @@ Measured on production from the rows' own timestamps (`started_at`,
 - `backend/tests/unit/test_category_import.py`: the parser on the documented
   shape and on broken shapes; refusal detection; the 25 limit; tenant
   predicates on every query including the bulk state update; failure text;
-  task registration and after-commit queueing.
+  task registration and after-commit queueing; that the task waits for a
+  spent quota only while it has waits left.
 - `backend/tests/unit/test_category_import_sweep.py`: the tenant predicate on
   every new query and bulk UPDATE; the limits and how they relate; the soft
   limit not being recorded as a product's failure; the task closing the

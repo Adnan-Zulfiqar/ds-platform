@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context import set_tenant_id
 from app.integrations.aliexpress import service as service_module
+from app.integrations.aliexpress.exceptions import AliExpressRateLimitError
 from app.integrations.woocommerce import client as woo
 from app.models.category_import import CategoryImportItem
 from app.models.product import Product, ProductVariant
@@ -165,6 +166,10 @@ class Supplier:
     def __init__(self) -> None:
         self.calls: list[dict[str, str]] = []
         self.search: Any = documented_first_page
+        #: While true, every product request is refused for quota. The body is
+        #: hand-written: the code is the one production answered
+        #: (2026-12-23), but no real ``AppApiCallLimit`` response was captured.
+        self.out_of_quota = False
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if "/auth/token" in str(request.url):
@@ -189,6 +194,11 @@ class Supplier:
         return httpx.Response(200, json={"error_response": {"code": "InvalidApiPath"}})
 
     def _product(self, product_id: str) -> httpx.Response:
+        if self.out_of_quota:
+            return httpx.Response(
+                200,
+                json={"error_response": {"type": "ISV", "code": "AppApiCallLimit"}},
+            )
         if product_id == GONE:
             return httpx.Response(
                 200,
@@ -933,6 +943,68 @@ async def test_one_products_failure_does_not_stop_the_rest(
     assert items[ONE_VARIANT]["state"] == "uploaded"
 
 
+async def test_a_product_refused_for_quota_waits_in_the_queue_and_is_uploaded_later(
+    client: AsyncClient,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Production, 2026-12-23: the refusal was recorded as a permanent
+    failure of the product, and the task went on to the next one."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+    supplier.out_of_quota = True
+
+    # What the worker does on any run that still has waits left. The raise is
+    # what makes ``BaseTask`` reschedule the task.
+    with pytest.raises(AliExpressRateLimitError) as refused:
+        await tasks._process_batch(tenant_of(owner), uuid.UUID(batch["batchId"]), may_wait=True)
+    set_tenant_id(tenant_of(owner))
+
+    assert refused.value.retry_after_seconds, "a refusal with no wait is retried within seconds"
+    waiting = await progress(client, headers, batch["batchId"])
+    assert waiting["finished"] is False
+    assert {item["state"] for item in waiting["items"]} == {"queued"}
+    assert {item["errorCode"] for item in waiting["items"]} == {None}
+    # The second product was not spent on a refusal that was already known.
+    assert supplier.methods().count("aliexpress.ds.product.get") == 1
+    assert shop.products == {}
+
+    supplier.out_of_quota = False
+    await run(owner, batch["batchId"])
+
+    after = await progress(client, headers, batch["batchId"])
+    assert after["finished"] is True
+    assert {item["state"] for item in after["items"]} == {"uploaded"}, after["items"]
+
+
+async def test_a_quota_that_never_reopens_ends_the_batch_with_the_reason(
+    client: AsyncClient,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The task's last run, with no waits left: the rows are closed with a
+    reason the merchant can read, not left ``queued`` for good."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+    supplier.out_of_quota = True
+
+    await tasks._process_batch(tenant_of(owner), uuid.UUID(batch["batchId"]), may_wait=False)
+    set_tenant_id(tenant_of(owner))
+
+    after = await progress(client, headers, batch["batchId"])
+    assert after["finished"] is True
+    assert {item["state"] for item in after["items"]} == {"failed"}
+    assert {item["errorCode"] for item in after["items"]} == {"aliexpress_rate_limited"}
+
+
 class TestWithoutAFreightQuote:
     """The real mapper, unstubbed: what a batch does today."""
 
@@ -1207,3 +1279,42 @@ async def test_at_the_time_limit_the_product_in_hand_is_closed_and_the_rest_stay
     assert items[ONE_VARIANT]["errorCode"] == "upload_interrupted"
     assert items[MANY_VARIANTS]["errorCode"] == "import_timed_out"
     assert items[GONE]["state"] == "queued"
+
+
+async def test_a_product_waiting_for_quota_is_left_alone_by_the_sweep(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    supplier: Supplier,
+    shop: UsdWoo,
+    queued: list[tuple[str, str]],
+    worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row waiting for the quota is ``queued`` and was changed moments ago,
+    so the sweep neither fails it nor finds it stuck in ``processing``. Only
+    when the rescheduled task is lost does the sweep act, and then it sends
+    the batch again."""
+    priced(monkeypatch)
+    owner, headers, store_id = await workspace(client)
+    batch = await start(client, headers, store_id, ONE_VARIANT, MANY_VARIANTS)
+    await forget_the_first_queueing(db_session, queued)
+    supplier.out_of_quota = True
+    nothing = {"requeued": 0, "resumed": 0, "needs_attention": 0, "failed": 0}
+
+    with pytest.raises(AliExpressRateLimitError):
+        await tasks._process_batch(tenant_of(owner), uuid.UUID(batch["batchId"]), may_wait=True)
+    set_tenant_id(tenant_of(owner))
+
+    async def states() -> set[str]:
+        return {i["state"] for i in (await progress(client, headers, batch["batchId"]))["items"]}
+
+    assert await states() == {"queued"}
+    assert await sweep(owner) == nothing
+    # The longest single wait is 15 minutes; 20 is past it, short of the sweep's 30.
+    await quiet_for(db_session, batch["batchId"], minutes=20)
+    assert await sweep(owner) == nothing
+    assert await states() == {"queued"} and queued == []
+    # The rescheduled task was lost: the sweep sends the batch again, and fails nothing.
+    await quiet_for(db_session, batch["batchId"], minutes=31)
+    assert await sweep(owner) == {**nothing, "requeued": 1}
+    assert await states() == {"queued"}

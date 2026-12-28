@@ -42,18 +42,42 @@ QUOTA_WAIT_MAX_RETRIES = 12
 #: database in the same second.
 QUOTA_WAIT_JITTER_SECONDS = 5.0
 
+#: The longest single wait. A supplier may state a ban of hours, and an
+#: estimated wait doubles on every refusal, so something has to bound it.
+#:
+#: Fifteen minutes because a waiting task is a message the worker holds
+#: unacknowledged, and RabbitMQ closes a channel whose delivery stays
+#: unacknowledged past its ``consumer_timeout`` (30 minutes by default; the
+#: figure is RabbitMQ's documentation, not measured on this stack). Half of
+#: that leaves room for the task itself to run.
+#:
+#: Trade-off: a ban stated to last longer than this is asked again every
+#: fifteen minutes, up to ``QUOTA_WAIT_MAX_RETRIES`` times, and the task then
+#: fails permanently after about three hours rather than waiting the ban out.
+QUOTA_WAIT_MAX_SECONDS = 900.0
 
-def quota_wait_seconds(exc: BaseException | None) -> float | None:
+
+def quota_wait_seconds(exc: BaseException | None, *, retries: int = 0) -> float | None:
     """The wait a failure asks for, or ``None`` when it names none.
 
     Read by attribute rather than by type: this module sits below the
     integrations and must not import them, and every rate-limit error in the
     codebase already carries ``retry_after_seconds``.
+
+    A wait the failure marks as an estimate (``retry_after_is_estimate``)
+    doubles with each retry already made. The supplier did not say how long
+    its limit lasts, so the only evidence is that the previous wait was not
+    long enough; asking again at the same interval would put all twelve
+    attempts inside twelve minutes of a limit that may last a day.
     """
     wait = getattr(exc, "retry_after_seconds", None)
     if isinstance(wait, bool) or not isinstance(wait, int | float) or wait <= 0:
         return None
-    return float(wait)
+    seconds = float(wait)
+    if getattr(exc, "retry_after_is_estimate", False) is True:
+        # The exponent is bounded: past the cap a larger one changes nothing.
+        seconds *= 2 ** min(max(retries, 0), 16)
+    return min(seconds, QUOTA_WAIT_MAX_SECONDS)
 
 
 class BaseTask(Task):
@@ -100,7 +124,7 @@ class BaseTask(Task):
         retried again. Keeping two counters would mean carrying state in the
         message, which is not worth it for a case this narrow.
         """
-        wait = quota_wait_seconds(exc)
+        wait = quota_wait_seconds(exc, retries=self.request.retries)
         if wait is None or eta is not None:
             return super().retry(
                 args=args,
