@@ -274,7 +274,7 @@ class TestTask:
         raise nobody retries would leave the batch ``queued`` for good."""
         seen: dict[str, Any] = {}
 
-        async def batch(_tenant: uuid.UUID, _batch: uuid.UUID, *, may_wait: bool) -> dict[str, Any]:
+        async def batch(*_args: Any, may_wait: bool) -> dict[str, Any]:
             seen["may_wait"] = may_wait
             return {}
 

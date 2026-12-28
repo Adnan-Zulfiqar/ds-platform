@@ -223,6 +223,13 @@ celery_app.conf.update(
             "task": "ai.reconcile_pipeline_bulk_runs",
             "schedule": 60 * 5,
         },
+        # Category batches a deploy, a restart or a time limit left
+        # unfinished. Ten minutes: a batch counts as stalled only after 30
+        # quiet minutes, so a tighter schedule would find nothing sooner.
+        "category-import-sweep": {
+            "task": "category_import.sweep",
+            "schedule": 60 * 10,
+        },
         "automation-run": {
             "task": "automation.run",
             "schedule": 60 * 60,
